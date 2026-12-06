@@ -1,6 +1,3 @@
-import tkinter as tk
-from tkinter import ttk, scrolledtext, messagebox
-import threading
 import sys
 import os
 import time
@@ -11,33 +8,16 @@ import shutil
 import hashlib
 import base64
 import subprocess
-import concurrent.futures
 import threading
 import uuid
 import json
-import requests
-import subprocess
+import queue
+import glob
 import urllib.parse
-import upload_5205  # <--- 新增這行，把上傳模組匯入
+import ctypes
 from __version__ import CURRENT_VERSION
-from tkinter import filedialog
-import pandas as pd
-
 
 VERSION_INFO_URL = "https://raw.githubusercontent.com/PyRoutine/AutoVoteApp/refs/heads/main/version.json"
-from PIL import Image
-
-# 強化加密所需模組
-from cryptography.fernet import Fernet
-from cryptography.hazmat.primitives import hashes
-from cryptography.hazmat.primitives.kdf.pbkdf2 import PBKDF2HMAC
-from cryptography.hazmat.backends import default_backend
-
-# Selenium Imports
-from selenium import webdriver
-from selenium.webdriver.edge.options import Options
-from selenium.webdriver.common.by import By
-from selenium.common.exceptions import StaleElementReferenceException
 
 # --- 自定義異常 ---
 class SystemMaintenanceError(Exception):
@@ -51,19 +31,22 @@ debug = 0
 driver = None
 voteinfolist = {}
 base_path = "./screenshots/"
-user_accounts = [] # <--- 新增：取代 shareholderIDs，儲存格式為 [{'name': '...', 'id': '...', 'login_type': '...'}]
-saved_sites = {} # <--- 新增：用來儲存自訂網址的字典
-browser_choice = "Edge" # <--- 新增：預設瀏覽器
+user_accounts = [] # 儲存格式為 [{'name': '...', 'id': '...', 'login_type': '...'}]
+saved_sites = {} # 用來儲存自訂網址的字典
+browser_choice = "Edge" # 預設瀏覽器
 name_source_mode = 1
-all_egift_records = {} # <--- 新增這行，用來收集所有帳號的 E-Gift
-session_egift_count = 0 # <--- 新增這行，用來紀錄這次任務遇到幾個 E-Gift
+all_egift_records = {} # 用來收集所有帳號的 E-Gift
+session_egift_count = 0 # 用來紀錄這次任務遇到幾個 E-Gift
 
-# 新增：速率分離與視窗記憶
+# 速率分離與視窗記憶
 vote_speed = 2.0  
 shot_speed = 0.5
 main_window_geom = ""
 disc_window_geom = ""
-pane_sash_pos = 0 #
+pane_sash_pos = 0
+ui_geom_ver = 0
+UI_GEOM_VERSION = 3
+DEFAULT_SASH_RATIO = 0.51
 
 screenshot_mode = 1 
 manual_vote = False
@@ -73,26 +56,63 @@ accept_list = []
 opposite_list = []
 abstain_list = []
 disclaimer_agreed = False
-join_draw = False # <--- 新增：是否參加抽獎的預設值
+join_draw = False # 是否參加抽獎的預設值
 
 session_results = {}
 user_name_map = {}
 execution_logs = []
-ignore_update_until = 0.0 # <--- 新增：紀錄暫停自動檢查更新的時間戳記
-last_selected_site = "【不開啟任何網頁】" # <--- 新增：記憶上次選擇的網頁
+ignore_update_until = 0.0 # 紀錄暫停自動檢查更新的時間戳記
+last_selected_site = "【不開啟任何網頁】" # 記憶上次選擇的網頁
 
 os.environ["QTWEBENGINE_CHROMIUM_FLAGS"] = "--log-level=3"
 
-# --- 更嚴謹的硬體金鑰衍生演算法 (PBKDF2HMAC) ---
+# --- Selenium 延遲載入 (加速程式開啟) ---
+_selenium_lock = threading.Lock()
+_selenium_loaded = False
+webdriver = None
+Options = None
+By = None
+StaleElementReferenceException = Exception
+EC = None
+WebDriverWait = None
+TimeoutException = TimeoutError
+
+def _ensure_selenium():
+    global _selenium_loaded, webdriver, Options, By, StaleElementReferenceException, EC, WebDriverWait, TimeoutException
+    if _selenium_loaded:
+        return
+    with _selenium_lock:
+        if _selenium_loaded:
+            return
+        from selenium import webdriver as _webdriver
+        from selenium.webdriver.edge.options import Options as _Options
+        from selenium.webdriver.common.by import By as _By
+        from selenium.common.exceptions import (
+            StaleElementReferenceException as _StaleEx,
+            TimeoutException as _TimeoutEx,
+        )
+        from selenium.webdriver.support import expected_conditions as _EC
+        from selenium.webdriver.support.ui import WebDriverWait as _WebDriverWait
+        webdriver = _webdriver
+        Options = _Options
+        By = _By
+        StaleElementReferenceException = _StaleEx
+        EC = _EC
+        WebDriverWait = _WebDriverWait
+        TimeoutException = _TimeoutEx
+        _selenium_loaded = True
+
+# --- 更嚴謹的硬體金鑰衍生演算法 (與 tkinter 載入並行預熱) ---
 def get_hw_key():
+    creation_flags = getattr(subprocess, 'CREATE_NO_WINDOW', 0)
     try:
         cmd = 'wmic baseboard get serialnumber'
-        output = subprocess.check_output(cmd, shell=True).decode(errors='ignore')
+        output = subprocess.check_output(cmd, shell=True, creationflags=creation_flags).decode(errors='ignore')
         hw_id = output.split('\n')[1].strip()
         
         if not hw_id or "To be filled" in hw_id or "None" in hw_id:
             cmd = 'wmic cpu get processorid'
-            output = subprocess.check_output(cmd, shell=True).decode(errors='ignore')
+            output = subprocess.check_output(cmd, shell=True, creationflags=creation_flags).decode(errors='ignore')
             hw_id = output.split('\n')[1].strip()
             
         if not hw_id or "To be filled" in hw_id or "None" in hw_id:
@@ -102,27 +122,56 @@ def get_hw_key():
         try: hw_id = str(uuid.getnode())
         except: hw_id = "Default_Fallback_Seed_12345"
         
-    # 加入 Salt 與 10萬次迭代增加破解難度
+    # 加入 Salt 與 10萬次迭代增加破解難度 (使用標準庫 hashlib 與 cryptography PBKDF2HMAC 完全等價)
     salt = b'TDCC_AutoVote_Secure_Salt_V4'
-    kdf = PBKDF2HMAC(
-        algorithm=hashes.SHA256(),
-        length=32,
-        salt=salt,
-        iterations=100000,
-        backend=default_backend()
-    )
-    return base64.urlsafe_b64encode(kdf.derive(hw_id.encode()))
+    derived = hashlib.pbkdf2_hmac('sha256', hw_id.encode(), salt, 100000, dklen=32)
+    return base64.urlsafe_b64encode(derived)
 
-cipher = Fernet(get_hw_key())
+_cipher_instance = None
+_cipher_ready = threading.Event()
+
+def _init_cipher_bg():
+    global _cipher_instance
+    try:
+        from cryptography.fernet import Fernet
+        _cipher_instance = Fernet(get_hw_key())
+    finally:
+        _cipher_ready.set()
+
+threading.Thread(target=_init_cipher_bg, daemon=True).start()
+
+# 在背景計算硬體金鑰的同時載入 Tkinter 並啟用 High-DPI
+try:
+    ctypes.windll.shcore.SetProcessDpiAwareness(1)
+except Exception:
+    try:
+        ctypes.windll.user32.SetProcessDPIAware()
+    except Exception:
+        pass
+
+import tkinter as tk
+from tkinter import ttk, messagebox, filedialog
+from ui_widgets import (
+    FONT_UI, FONT_MONO, F_BODY, F_BOLD, F_TITLE, F_MONO, THEME,
+    _style_window_titlebar, _apply_window_icon, _center_window,
+    RoundedBox, RoundedPill, RoundedButton,
+    create_modern_button, create_bordered_text, create_card,
+    ScrollableFrame, TextRedirector, configure_ttk_styles,
+)
+from ui_layout import build_main_widgets
+
+def get_cipher():
+    _cipher_ready.wait()
+    return _cipher_instance
 
 def encrypt_data(data_str):
     if not data_str: return ""
-    return cipher.encrypt(data_str.encode()).decode()
+    return get_cipher().encrypt(data_str.encode()).decode()
 
 def decrypt_data(encrypted_str):
     if not encrypted_str: return ""
     try:
-        return cipher.decrypt(encrypted_str.encode()).decode()
+        return get_cipher().decrypt(encrypted_str.encode()).decode()
     except:
         return "" 
 
@@ -142,8 +191,6 @@ def get_app_data_path():
 
 CONFIG_DIR = get_app_data_path()
 
-import urllib.parse # 確保最上方有這個模組，或是直接讓它在函式裡被呼叫也可以
-
 def check_for_updates(auto=False):
     # 啟動背景執行緒來檢查網路，避免卡死主視窗 UI
     threading.Thread(target=_check_for_updates_thread, args=(auto,), daemon=True).start()
@@ -156,6 +203,7 @@ def _check_for_updates_thread(auto):
         return
 
     try:
+        import requests
         timestamp = int(time.time())
         url_with_timestamp = f"{VERSION_INFO_URL}?t={timestamp}"
         
@@ -177,78 +225,121 @@ def _check_for_updates_thread(auto):
                 app.after(0, lambda: messagebox.showinfo("檢查更新", f"目前已是最新版本 (v{CURRENT_VERSION})"))
     except Exception as e:
         if not auto:
-            app.after(0, lambda: messagebox.showerror("更新失敗", f"無法檢查更新，請確認網路連線。\n({e})"))
+            app.after(0, lambda err=e: messagebox.showerror("更新失敗", f"無法檢查更新，請確認網路連線。\n({err})"))
 
 def _show_update_window(remote_version, download_url, update_notes, auto):
-    # --- 建立自定義的更新通知視窗 ---
     update_win = tk.Toplevel()
     update_win.title("軟體更新通知")
-    update_win.attributes('-topmost', True) # 視窗置頂
-    
-    # 設定一個最小寬高，避免內容太少時視窗縮得太小
-    update_win.minsize(400, 200)
+    update_win.configure(bg=THEME["bg"])
+    update_win.attributes('-topmost', True)
+    update_win.minsize(440, 290)
+    _apply_window_icon(update_win)
+    _style_window_titlebar(update_win, THEME["header_bg"], THEME["text"])
 
-    msg = (
-        f"🎉 發現新版本！\n\n"
-        f"目前版本: v{CURRENT_VERSION}\n"
-        f"最新版本: v{remote_version}\n\n"
-        f"【本次更新內容】\n"
-        f"{update_notes}\n"
+    outer = tk.Frame(update_win, bg=THEME["bg"], padx=18, pady=16)
+    outer.pack(fill="both", expand=True)
+
+    card_box = RoundedBox(outer, radius=14, outer_bg=THEME["bg"], fill=THEME["card_bg"], border=THEME["card_border"], pad_x=18, pad_y=16, top_highlight="#FFFFFF")
+    card_box.pack(fill="both", expand=True)
+    content = card_box.inner
+
+    hdr = tk.Frame(content, bg=THEME["card_bg"])
+    hdr.pack(fill="x", pady=(0, 10))
+    tk.Frame(hdr, bg=THEME["primary"], width=4, height=18).pack(side="left", padx=(0, 8))
+    tk.Label(
+        hdr,
+        text="發現新版本",
+        font=F_TITLE,
+        bg=THEME["card_bg"],
+        fg=THEME["text"],
+        anchor="w",
+    ).pack(side="left")
+
+    ver_box = RoundedBox(content, radius=10, outer_bg=THEME["card_bg"], fill=THEME["subtle_bg"], border=THEME["card_border"], pad_x=12, pad_y=8)
+    ver_box.pack(fill="x", pady=(0, 12))
+    ver_row = ver_box.inner
+    tk.Label(
+        ver_row,
+        text=f"目前版本：v{CURRENT_VERSION}",
+        font=F_BODY,
+        bg=THEME["subtle_bg"],
+        fg=THEME["text_sec"],
+    ).pack(side="left")
+    tk.Label(
+        ver_row,
+        text="  ->  ",
+        font=F_BOLD,
+        bg=THEME["subtle_bg"],
+        fg=THEME["text_muted"],
+    ).pack(side="left")
+    tk.Label(
+        ver_row,
+        text=f"最新版本：v{remote_version}",
+        font=F_BOLD,
+        bg=THEME["subtle_bg"],
+        fg=THEME["primary"],
+    ).pack(side="left")
+
+    tk.Label(
+        content,
+        text="本次更新內容",
+        font=F_BOLD,
+        bg=THEME["card_bg"],
+        fg=THEME["text_sec"],
+        anchor="w",
+    ).pack(fill="x", pady=(0, 4))
+
+    notes_box = RoundedBox(content, radius=10, outer_bg=THEME["card_bg"], fill=THEME["subtle_bg"], border=THEME["card_border"], pad_x=10, pad_y=8)
+    notes_box.pack(fill="both", expand=True)
+    notes_text = tk.Text(
+        notes_box.inner,
+        height=6,
+        font=F_BODY,
+        bg=THEME["subtle_bg"],
+        fg=THEME["text"],
+        relief="flat",
+        bd=0,
+        padx=2,
+        pady=2,
+        wrap="word",
     )
-    
-    # 用一個 Frame 把所有東西包起來，方便控制邊距
-    content_frame = ttk.Frame(update_win, padding=20)
-    content_frame.pack(fill="both", expand=True)
-    
-    # Label 會根據內容的多寡自動把高度撐開，wraplength 控制寬度到多少時自動換行
-    msg_label = tk.Label(content_frame, text=msg, font=("Microsoft JhengHei", 10), justify="left", wraplength=360)
-    msg_label.pack(fill="both", expand=True)
-    
+    notes_text.insert("1.0", update_notes)
+    notes_text.configure(state="disabled")
+    notes_text.pack(fill="both", expand=True)
+
     ignore_var = tk.BooleanVar(value=False)
-    
-    # 只有自動檢查觸發時，才顯示「7天內不再檢查」的勾選框
     if auto:
-        ttk.Checkbutton(content_frame, text="7天內不再自動檢查更新", variable=ignore_var).pack(pady=(10, 0))
-    
-    btn_frame = ttk.Frame(content_frame)
-    btn_frame.pack(pady=(20, 0))
-    
+        ttk.Checkbutton(content, text="7天內不再自動檢查更新", variable=ignore_var, style="Modern.TCheckbutton").pack(anchor="w", pady=(10, 0))
+
+    btn_frame = tk.Frame(content, bg=THEME["card_bg"])
+    btn_frame.pack(fill="x", pady=(14, 0))
+
     def on_yes():
         update_win.destroy()
         perform_update(download_url)
-        
+
     def on_no():
         if auto and ignore_var.get():
             global ignore_update_until
-            # 紀錄 7 天後的時間戳記
             ignore_update_until = time.time() + 7 * 24 * 60 * 60
-            try: app.save_config() # 呼叫主程式存檔
+            try: app.save_config()
             except: pass
         update_win.destroy()
-        
-    ttk.Button(btn_frame, text="立即下載更新", command=on_yes, style='Action.TButton').pack(side="left", padx=10, ipadx=10)
-    ttk.Button(btn_frame, text="稍後再說", command=on_no).pack(side="left", padx=10, ipadx=10)
 
-    # ==========================================
-    # 🌟 動態計算視窗大小與置中魔法
-    # ==========================================
-    # 先讓系統在背景排版，計算出各元件實際需要的長寬
+    create_modern_button(btn_frame, "立即下載更新", on_yes, variant="primary", padx=18, pady=7).pack(side="right", padx=(8, 0))
+    create_modern_button(btn_frame, "稍後再說", on_no, variant="secondary", padx=16, pady=6).pack(side="right")
+
     update_win.update_idletasks()
-    
-    # 取得自動撐開後的實際寬度與高度
-    req_w = update_win.winfo_reqwidth()
-    req_h = update_win.winfo_reqheight()
-    
-    # 計算置中座標
-    x = (update_win.winfo_screenwidth() // 2) - (req_w // 2)
-    y = (update_win.winfo_screenheight() // 2) - (req_h // 2)
-    
-    # 套用動態計算出的大小與置中位置
-    update_win.geometry(f'{req_w}x{req_h}+{x}+{y}')
+    req_w = max(470, update_win.winfo_reqwidth())
+    req_h = max(340, update_win.winfo_reqheight())
+    _center_window(update_win, req_w, req_h)
 
             
 def perform_update(download_url):
     try:
+        import requests
+        import concurrent.futures
+
         current_exe_path = os.path.abspath(sys.executable)
         current_dir = os.path.dirname(current_exe_path)
         current_exe_name = os.path.basename(current_exe_path)
@@ -263,34 +354,35 @@ def perform_update(download_url):
         bat_path = os.path.join(current_dir, "updater.bat")
 
         # ==========================================
-        # 🎨 建立獨立的下載進度條視窗
+        # 🎨 建立獨立的現代化下載進度條視窗
         # ==========================================
         progress_win = tk.Toplevel()
         progress_win.title("軟體更新中")
-        progress_win.geometry("350x160")
-        progress_win.attributes('-topmost', True) # 視窗置頂
-        
-        # 讓進度視窗置中於螢幕
-        progress_win.update_idletasks()
-        w = progress_win.winfo_width()
-        h = progress_win.winfo_height()
-        x = (progress_win.winfo_screenwidth() // 2) - (w // 2)
-        y = (progress_win.winfo_screenheight() // 2) - (h // 2)
-        progress_win.geometry(f'{w}x{h}+{x}+{y}')
+        progress_win.configure(bg=THEME["bg"])
+        progress_win.attributes('-topmost', True)
+        _apply_window_icon(progress_win)
+        _style_window_titlebar(progress_win, THEME["header_bg"], THEME["text"])
+        _center_window(progress_win, 410, 200)
 
-        tk.Label(progress_win, text="🚀 正在為您下載最新版本...", font=("Microsoft JhengHei", 11, "bold")).pack(pady=(15, 5))
-        tk.Label(progress_win, text="下載完成前請勿關閉程式", font=("Microsoft JhengHei", 9), fg="#d9534f").pack(pady=(0, 10))
+        outer = tk.Frame(progress_win, bg=THEME["bg"], padx=16, pady=16)
+        outer.pack(fill="both", expand=True)
+        card_box = RoundedBox(outer, radius=14, outer_bg=THEME["bg"], fill=THEME["card_bg"], border=THEME["card_border"], pad_x=18, pad_y=16, top_highlight="#FFFFFF")
+        card_box.pack(fill="both", expand=True)
+        card = card_box.inner
+
+        tk.Label(card, text="正在下載最新版本...", font=F_TITLE, bg=THEME["card_bg"], fg=THEME["text"]).pack(anchor="w", pady=(0, 3))
+        tk.Label(card, text="下載完成前請勿關閉程式", font=F_BODY, bg=THEME["card_bg"], fg=THEME["danger"]).pack(anchor="w", pady=(0, 12))
         
         progress_var = tk.DoubleVar()
-        progress_bar = ttk.Progressbar(progress_win, variable=progress_var, maximum=100, length=280)
-        progress_bar.pack(pady=5)
+        progress_bar = ttk.Progressbar(card, variable=progress_var, maximum=100, length=330, style="Modern.Horizontal.TProgressbar")
+        progress_bar.pack(fill="x", pady=4)
         
-        status_label = tk.Label(progress_win, text="準備連線...", font=("Consolas", 9))
-        status_label.pack(pady=5)
+        status_label = tk.Label(card, text="準備連線...", font=F_MONO, bg=THEME["card_bg"], fg=THEME["text_sec"])
+        status_label.pack(anchor="w", pady=(6, 0))
         progress_win.update()
 
         # ==========================================
-        # 🚀速下載引擎 (多執行緒 + UI 連動)
+        # 🚀 加速下載引擎 (多執行緒 + UI 連動)
         # ==========================================
         head_req = requests.head(download_url, allow_redirects=True)
         total_size = int(head_req.headers.get('content-length', 0))
@@ -309,7 +401,6 @@ def perform_update(download_url):
                 for chunk in resp.iter_content(chunk_size=65536):
                     if chunk:
                         data.extend(chunk)
-                        # 安全地累加已下載的量
                         with lock:
                             downloaded_size += len(chunk)
                 return data
@@ -321,7 +412,6 @@ def perform_update(download_url):
                     end = start + chunk_size - 1 if i < threads_count - 1 else total_size - 1
                     futures.append(executor.submit(download_range, start, end))
                 
-                # 主執行緒負責不斷刷新 UI，直到下載完畢
                 while any(not f.done() for f in futures):
                     with lock:
                         current_dl = downloaded_size
@@ -329,14 +419,12 @@ def perform_update(download_url):
                     progress_var.set(percent)
                     status_label.config(text=f"已下載: {current_dl/(1024*1024):.1f} MB / {total_size/(1024*1024):.1f} MB ({percent:.1f}%)")
                     progress_win.update()
-                    time.sleep(0.05) # 稍微休息避免 UI 卡死
+                    time.sleep(0.05)
 
-                # 組合碎片存檔
                 with open(temp_exe_path, 'wb') as f:
                     for future in futures:
                         f.write(future.result())
         else:
-            # 防呆：如果伺服器不給檔案大小，使用單線程 + 跑馬燈模式
             with requests.get(download_url, stream=True) as r:
                 r.raise_for_status()
                 with open(temp_exe_path, 'wb') as f:
@@ -351,11 +439,11 @@ def perform_update(download_url):
         # ==========================================
         # 🔄 下載完成，產生 BAT 腳本並重啟
         # ==========================================
-        status_label.config(text="✅ 下載完成！正在重新啟動...")
+        status_label.config(text="✅ 下載完成！正在重新啟動...", fg=THEME["success"])
         progress_var.set(100)
         progress_bar.config(mode='determinate')
         progress_win.update()
-        time.sleep(1) # 讓使用者看一眼「下載完成」的字眼
+        time.sleep(1)
         progress_win.destroy()
 
         bat_content = f"""@echo off
@@ -418,14 +506,16 @@ def get_executable_dir():
 os.chdir(get_executable_dir())
 
 def force_quit_driver(driver_instance):
+    creation_flags = getattr(subprocess, 'CREATE_NO_WINDOW', 0)
     try:
-        subprocess.run("taskkill /F /IM msedge.exe /T", shell=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-        subprocess.run("taskkill /F /IM msedgedriver.exe /T", shell=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        subprocess.run("taskkill /F /IM msedge.exe /T", shell=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, creationflags=creation_flags)
+        subprocess.run("taskkill /F /IM msedgedriver.exe /T", shell=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, creationflags=creation_flags)
     except: pass
 
 # --- 核心功能函數 ---
 
 def get_driver():
+    _ensure_selenium()
     edge_options = Options()
     edge_options.page_load_strategy = 'eager' 
     edge_options.add_experimental_option("excludeSwitches", ["enable-automation"])
@@ -442,7 +532,7 @@ def get_driver():
     edge_options.add_argument("--remote-allow-origins=*")
     prefs = {
         "profile.default_content_setting_values.notifications": 2,
-        "profile.managed_default_content_settings.insecure_private_network_requests": 1, # 加上逗號
+        "profile.managed_default_content_settings.insecure_private_network_requests": 1,
         "credentials_enable_service": False,
         "profile.password_manager_enabled": False
     }
@@ -450,7 +540,6 @@ def get_driver():
     try:
         driver = webdriver.Edge(options=edge_options)
         try:
-            import ctypes
             screen_w = ctypes.windll.user32.GetSystemMetrics(0)
             screen_h = ctypes.windll.user32.GetSystemMetrics(1)
             
@@ -564,6 +653,7 @@ def pass_active_form():
 
 def autoLogin(user_ID, current_login_type="券商網路下單憑證"):
     global driver, vote_speed
+    _ensure_selenium()
     log_msg(f"正在為您登入帳號: {user_ID} ({current_login_type})")
     
     base_wait = 0.1 * vote_speed
@@ -654,10 +744,6 @@ def autoLogin(user_ID, current_login_type="券商網路下單憑證"):
         
                 
         try:
-            from selenium.webdriver.support import expected_conditions as EC
-            from selenium.webdriver.support.ui import WebDriverWait
-            from selenium.common.exceptions import TimeoutException
-            
             try:
                 WebDriverWait(driver, 1).until(EC.alert_is_present())
                 alert = driver.switch_to.alert
@@ -1409,6 +1495,7 @@ def autovote(user_ID):
 def screenshot(user_id, info, override_name=None):
     global base_path, screenshot_mode, driver, user_name_map, shot_speed # <--- 修正：將 time_speed 改為 shot_speed
     try:
+        from PIL import Image
         driver.execute_script("""
             document.body.style.width = '1600px';      
             document.body.style.minWidth = '1600px';   
@@ -2002,109 +2089,106 @@ def generate_session_report(start_t=None, end_t=None, count=0):
     except Exception as e:
         log_msg(f"報告產生失敗: {e}")
 
-class TextRedirector(object):
-    def __init__(self, widget, tag="stdout"):
-        self.widget = widget
-        self.tag = tag
-    def write(self, str):
-        self.widget.configure(state="normal")
-        self.widget.insert("end", str, (self.tag,))
-        self.widget.see("end")
-        self.widget.configure(state="disabled")
-    def flush(self): pass
-
 class App(tk.Tk):
     def __init__(self):
         super().__init__()
+        self.withdraw()
         self.title("股東e票通 - 輕鬆投自動化助手")
         
         # 預先載入設定，以取得儲存的視窗大小
         self.load_config()
-        
-        # 套用記憶的主視窗大小，或使用預設大小
-        # 套用記憶的主視窗大小，或使用預設大小
+        self._upgrading_geom = (ui_geom_ver < UI_GEOM_VERSION)
+
+        # 套用記憶的主視窗大小，並防止視窗超出螢幕邊界
+        sw = self.winfo_screenwidth()
+        sh = self.winfo_screenheight()
+        default_w = min(1180, int(sw * 0.92))
+        default_h = min(920, max(580, int((sh - 88) * 0.94)))
+        min_w = min(840, int(sw * 0.85))
+        min_h = min(680, int(sh * 0.75))
+        max_h = max(min_h, sh - 88)
+        applied_geom = False
         if main_window_geom:
-            self.geometry(main_window_geom)
-        else:
-            window_width = 950  # <--- 加寬以容納右邊的狀態區
-            window_height = 680 # <--- 高度可微縮減
-            screen_width = self.winfo_screenwidth()
-            screen_height = self.winfo_screenheight()      
-            x_cordinate = int(screen_width / 8) 
-            y_cordinate = int(screen_height / 10)
-            self.geometry(f"{window_width}x{window_height}+{x_cordinate}+{y_cordinate}")
-        
-        # 確保視窗可以調整大小，但不要縮到太小影響版面
-        self.minsize(500, 500)
+            m = re.match(r'^(\d+)x(\d+)\+(-?\d+)\+(-?\d+)$', main_window_geom.strip())
+            if m:
+                gw, gh, gx, gy = int(m.group(1)), int(m.group(2)), int(m.group(3)), int(m.group(4))
+                gw = max(min_w, min(gw, sw))
+                gh = max(min_h, min(gh, max_h))
+                if self._upgrading_geom:
+                    if gw < default_w:
+                        gw = default_w
+                    if gh < default_h:
+                        gh = default_h
+                max_x = max(0, sw - gw)
+                max_y = max(0, sh - gh - 88)
+                if 0 <= gx < sw - 80 and 0 <= gy < sh - 80:
+                    gx = max(0, min(gx, max_x))
+                    gy = max(0, min(gy, max_y))
+                    self.geometry(f"{gw}x{gh}+{gx}+{gy}")
+                    applied_geom = True
+        if not applied_geom:
+            x_cordinate = max(0, (sw - default_w) // 2)
+            y_cordinate = max(0, (sh - default_h - 88) // 2)
+            self.geometry(f"{default_w}x{default_h}+{x_cordinate}+{y_cordinate}")
+
+        self.minsize(min_w, min_h)
         self.resizable(True, True)
-        
-        # 攔截關閉事件，儲存視窗大小再關閉
         self.protocol("WM_DELETE_WINDOW", self.on_closing)
-        
-        self.style = ttk.Style(self)
-        try: self.style.theme_use('clam') 
-        except: pass
-        
-        main_font = ('Microsoft JhengHei', 10)
-        bold_font = ('Microsoft JhengHei', 10, 'bold')
-        # --- UI 極簡黑白專業風 (搭配重點紅) ---
-        app_bg = '#E8E8E8'     # 改為灰色背景
-        text_color = '#111111' # 深黑文字
-        
-        self.configure(bg=app_bg) 
 
-        self.style.configure('.', font=main_font, background=app_bg, foreground=text_color)
-        self.style.configure('TFrame', background=app_bg)
-        
-        # 標題外框：黑白對比
-        self.style.configure('TLabelframe', background=app_bg, font=bold_font, foreground=text_color)
-        self.style.configure('TLabelframe.Label', background=app_bg, font=bold_font, foreground=text_color)
-        
-        # 啟動動作按鈕：深灰色 (專業感)
-        self.style.configure('Action.TButton', font=bold_font, foreground='white', background='#333333', borderwidth=0)
-        self.style.map('Action.TButton', background=[('active', '#000000')])
-        
-        # 一般按鈕：淺灰色
-        self.style.configure('Normal.TButton', font=main_font, foreground=text_color, background='#CCCCCC')
-        self.style.map('Normal.TButton', background=[('active', '#AAAAAA')])
-        
-        # 撤銷/儲存/危險按鈕：重點紅色 (保留)
-        self.style.configure('Red.TButton', font=bold_font, foreground='white', background='#CC0000', borderwidth=0)
-        self.style.map('Red.TButton', background=[('active', '#990000')]) 
-        
-        self.style.configure('TLabel', background=app_bg, font=main_font, foreground=text_color)
-        
-        # 標籤頁 (Notebook)：灰白切換
-        self.style.configure('TNotebook', background='#D0D0D0')
-        self.style.configure('TNotebook.Tab', font=bold_font, padding=[12, 6], background='#D0D0D0', foreground='#444444')
-        self.style.map('TNotebook.Tab', background=[('selected', '#E8E8E8')], foreground=[('selected', '#000000')])
-        # -------------------
+        _apply_window_icon(self)
+        self.configure(bg=THEME["bg"])
 
-        
-        try:
-            import sys
-            import os
-            # PyInstaller 執行時會將檔案解壓縮到 _MEIPASS 暫存資料夾
-            base_path = getattr(sys, '_MEIPASS', os.path.dirname(os.path.abspath(__file__)))
-            icon_path = os.path.join(base_path, 'icon.ico')
-            self.iconbitmap(icon_path)
-        except Exception as e:
-            pass # 找不到就算了，不影響主程式執行
-
+        self.configure_styles()
         self.create_widgets()
-        sys.stdout = TextRedirector(self.log_text, "stdout")
-        sys.stderr = TextRedirector(self.log_text, "stderr")
+
+        self._stdout_redirector = TextRedirector(self.log_text, "stdout")
+        self._stderr_redirector = TextRedirector(self.log_text, "stderr")
+        sys.stdout = self._stdout_redirector
+        sys.stderr = self._stderr_redirector
+        self._stdout_redirector.start_polling()
+        self._stderr_redirector.start_polling()
+
         log_msg("=== 歡迎使用 股東e票通 - 輕鬆投自動化助手 ===")
         log_msg("本程式為輔助投票+截圖小幫手，資料皆留存於電腦內，請放心使用")
         log_msg("小提示: 第一次使用請先到 [設定] 頁面輸入帳號喔！")
-        
-        self.after(200, self.show_disclaimer)
-        self.after(100, lambda: check_for_updates(auto=True))
+
+        self.deiconify()
+        self.after(10, lambda: _style_window_titlebar(self, THEME["header_bg"], THEME["text"]))
+        self.after(180, self.show_disclaimer)
+        self.after(120, lambda: check_for_updates(auto=True))
+
+    def configure_styles(self):
+        configure_ttk_styles(self)
+
+    def set_task_status(self, text, busy=False):
+        def _apply():
+            if not hasattr(self, 'status_badge_lbl'):
+                return
+            if busy:
+                self.status_badge_box.set_colors(fill=THEME["primary_soft"], border=THEME["primary_soft_border"])
+                self.status_badge_dot.configure(bg=THEME["primary"])
+                self.status_badge_lbl.configure(text=text, bg=THEME["primary_soft"], fg=THEME["primary"])
+            else:
+                self.status_badge_box.set_colors(fill=THEME["success_soft"], border=THEME["success_border"])
+                self.status_badge_dot.configure(bg=THEME["success"])
+                self.status_badge_lbl.configure(text=text, bg=THEME["success_soft"], fg=THEME["success"])
+        if threading.current_thread() is threading.main_thread():
+            _apply()
+        else:
+            self.after(0, _apply)
+
+    def open_screenshots_folder(self):
+        abs_path = os.path.abspath(base_path)
+        if not os.path.exists(abs_path):
+            os.makedirs(abs_path)
+        try:
+            subprocess.Popen(f'explorer "{abs_path}"')
+        except Exception as e:
+            log_msg(f"開啟截圖資料夾失敗: {e}")
         
     def on_closing(self):
         global main_window_geom, pane_sash_pos
         main_window_geom = self.geometry()
-        # 捕捉 PanedWindow 的分隔線位置 (如果有的話)
         if hasattr(self, 'pane'):
             try: pane_sash_pos = self.pane.sashpos(0)
             except: pass
@@ -2117,17 +2201,25 @@ class App(tk.Tk):
             
         disclaimer_win = tk.Toplevel(self)
         disclaimer_win.title("免責聲明與使用提示")
+        disclaimer_win.configure(bg=THEME["bg"])
+        _apply_window_icon(disclaimer_win)
+        _style_window_titlebar(disclaimer_win, THEME["header_bg"], THEME["text"])
         
+        sw = self.winfo_screenwidth()
+        sh = self.winfo_screenheight()
+        applied_disc = False
         if disc_window_geom:
-            disclaimer_win.geometry(disc_window_geom)
-        else:
-            w, h = 550, 510 
-            x = self.winfo_x() + (self.winfo_width() // 2) - (w // 2)
-            y = self.winfo_y() + (self.winfo_height() // 2) - (h // 2)
-            disclaimer_win.geometry(f"{w}x{h}+{x}+{y}")
+            m = re.match(r'^(\d+)x(\d+)\+(-?\d+)\+(-?\d+)$', disc_window_geom.strip())
+            if m:
+                gw, gh, gx, gy = int(m.group(1)), int(m.group(2)), int(m.group(3)), int(m.group(4))
+                if 0 <= gx < sw - 80 and 0 <= gy < sh - 80:
+                    disclaimer_win.geometry(f"{gw}x{gh}+{gx}+{gy}")
+                    applied_disc = True
+        if not applied_disc:
+            _center_window(disclaimer_win, 590, 585, parent=self)
             
         disclaimer_win.resizable(True, True)
-        disclaimer_win.minsize(400, 400)
+        disclaimer_win.minsize(440, 440)
         disclaimer_win.transient(self)
         
         def on_disclaimer_close():
@@ -2138,7 +2230,6 @@ class App(tk.Tk):
         
         if not disclaimer_agreed:
             disclaimer_win.grab_set()
-            # 沒同意直接按右上角關閉的話，連主程式一起關
             def on_force_close():
                 global disc_window_geom
                 disc_window_geom = disclaimer_win.geometry()
@@ -2148,52 +2239,120 @@ class App(tk.Tk):
         else:
             disclaimer_win.protocol("WM_DELETE_WINDOW", on_disclaimer_close)
 
-        container = ttk.Frame(disclaimer_win, padding="20")
-        container.pack(fill="both", expand=True)
+        outer = tk.Frame(disclaimer_win, bg=THEME["bg"], padx=16, pady=14)
+        outer.pack(fill="both", expand=True)
 
-        title_lbl = ttk.Label(container, text="【 免責聲明與使用提示 】", font=('Microsoft JhengHei', 14, 'bold'), foreground='#0056b3')
-        title_lbl.pack(pady=(0, 10))
+        card_box = RoundedBox(
+            outer,
+            radius=14,
+            outer_bg=THEME["bg"],
+            fill=THEME["card_bg"],
+            border=THEME["card_border"],
+            pad_x=20,
+            pad_y=16,
+            top_highlight="#FFFFFF",
+        )
+        card_box.pack(fill="both", expand=True)
+        container = card_box.inner
 
-        def add_section(parent, title, content):
-            section_frame = ttk.Frame(parent)
-            section_frame.pack(fill="x", pady=4)
-            t = tk.Label(section_frame, text=title, font=('Microsoft JhengHei', 11, 'bold'), anchor="w", justify="left")
-            t.pack(fill="x")
-            c = tk.Label(section_frame, text=content, font=('Microsoft JhengHei', 10), anchor="w", justify="left", wraplength=480)
-            c.pack(fill="x", padx=(10, 0))
+        hdr = tk.Frame(container, bg=THEME["card_bg"])
+        hdr.pack(fill="x", pady=(0, 2))
+        tk.Frame(hdr, bg=THEME["primary"], width=4, height=18).pack(side="left", padx=(0, 8))
+        tk.Label(
+            hdr,
+            text="免責聲明與使用提示",
+            font=F_TITLE,
+            bg=THEME["card_bg"],
+            fg=THEME["text"],
+            anchor="w",
+        ).pack(side="left")
+        tk.Label(
+            container,
+            text="請在開始使用前確認以下安全與授權條款",
+            font=F_BODY,
+            bg=THEME["card_bg"],
+            fg=THEME["text_muted"],
+            anchor="w",
+        ).pack(fill="x", pady=(0, 10))
 
-        add_section(container, "一、 安全保證", "此軟體程式碼為 Python 腳本指令\n所有操作皆在您的「本地電腦端」執行，絕無上傳個人資料或傳輸密碼至網路之行為，請安心使用。")
-        add_section(container, "二、 本地儲存", "程式記憶之檔案皆經加密處理並儲存於您的電腦路徑中，詳細路徑可於「設定」頁面查看。")
-        
+        sections_wrap = tk.Frame(container, bg=THEME["card_bg"])
+        sections_wrap.pack(fill="both", expand=True)
+        content_labels = []
+
+        def add_section(title, content):
+            sbox = RoundedBox(
+                sections_wrap,
+                radius=10,
+                outer_bg=THEME["card_bg"],
+                fill=THEME["subtle_bg"],
+                border=THEME["card_border"],
+                pad_x=12,
+                pad_y=8,
+            )
+            sbox.pack(fill="x", pady=4)
+            box = sbox.inner
+            tk.Label(
+                box,
+                text=title,
+                font=F_BOLD,
+                bg=THEME["subtle_bg"],
+                fg=THEME["primary"],
+                anchor="w",
+                justify="left",
+            ).pack(fill="x")
+            c = tk.Label(
+                box,
+                text=content,
+                font=F_BODY,
+                bg=THEME["subtle_bg"],
+                fg=THEME["text_sec"],
+                anchor="w",
+                justify="left",
+                wraplength=470,
+            )
+            c.pack(fill="x", pady=(2, 0))
+            content_labels.append(c)
+
+        add_section("一、安全保證", "此軟體程式碼為 Python 腳本指令。所有操作皆在您的「本地電腦端」執行，絕無上傳個人資料或傳輸密碼至網路之行為，請安心使用。")
+        add_section("二、本地儲存", "程式記憶之檔案皆經加密處理並儲存於您的電腦路徑中，詳細路徑可於「系統資訊」頁面查看。")
         legal_text = (
             "1. 使用者啟動程式即代表已獲得名單內股東之合法授權。\n"
             "2. 程式將自動點選系統告知條款，使用者視同已閱讀並同意。\n"
             "3. 任何因違反證交法之行為，概由使用者本人承擔全部法律責任。"
         )
-        add_section(container, "三、 法律聲明與授權確認", legal_text)
+        add_section("三、法律聲明與授權確認", legal_text)
+        add_section("四、首次使用須知", "第一次使用請務必先前往「設定」分頁，輸入身分證字號等資訊並按下儲存，否則自動化任務將無法正常執行。")
 
-        add_section(container, "四、 首次使用須知", "第一次使用請務必先前往「設定」分頁，輸入身分證字號等資訊並按下儲存，否則自動化任務將無法正常執行。")
+        def _sync_wrap(e):
+            w = max(280, e.width - 78)
+            for lbl in content_labels:
+                lbl.configure(wraplength=w)
+        container.bind("<Configure>", _sync_wrap)
 
-        footer_msg = "\n點擊下方「我已同意」按鈕，即代表您已了解並同意上述說明。"
-        footer_lbl = ttk.Label(container, text=footer_msg, font=('Microsoft JhengHei', 10, 'italic'), foreground='#666')
-        footer_lbl.pack(pady=(0, 0))
+        footer_lbl = tk.Label(
+            container,
+            text="點擊下方按鈕即代表您已了解並同意上述說明。",
+            font=F_BODY,
+            bg=THEME["card_bg"],
+            fg=THEME["text_muted"],
+            anchor="w",
+        )
+        footer_lbl.pack(fill="x", pady=(8, 8))
 
-        btn_frame = ttk.Frame(disclaimer_win)
-        btn_frame.pack(fill="x", pady=(0, 5))
+        btn_frame = tk.Frame(container, bg=THEME["card_bg"])
+        btn_frame.pack(fill="x")
         
         if not disclaimer_agreed:
             def on_agree():
                 global disclaimer_agreed
                 disclaimer_agreed = True
                 on_disclaimer_close()
-            agree_btn = ttk.Button(btn_frame, text="我已同意並開始使用", command=on_agree, style='Action.TButton')
-            agree_btn.pack(pady=(0, 5), ipadx=20, ipady=5)
+            create_modern_button(btn_frame, "我已同意並開始使用", on_agree, variant="primary", padx=22, pady=8, font=F_BOLD).pack(fill="x")
         else:
-            close_btn = ttk.Button(btn_frame, text="關閉視窗", command=on_disclaimer_close)
-            close_btn.pack(pady=(0, 5), ipadx=20)
+            create_modern_button(btn_frame, "關閉視窗", on_disclaimer_close, variant="secondary", padx=22, pady=7).pack(fill="x")
 
     def load_config(self):
-        global user_accounts, vote_speed, shot_speed, screenshot_mode, manual_vote, default_vote, accept_list, opposite_list, abstain_list, disclaimer_agreed, main_window_geom, disc_window_geom, join_draw, ignore_update_until, saved_sites, browser_choice, last_selected_site, name_source_mode, pane_sash_pos
+        global user_accounts, vote_speed, shot_speed, screenshot_mode, manual_vote, default_vote, accept_list, opposite_list, abstain_list, disclaimer_agreed, main_window_geom, disc_window_geom, join_draw, ignore_update_until, saved_sites, browser_choice, last_selected_site, name_source_mode, pane_sash_pos, login_type, ui_geom_ver
         conf_path = os.path.join(CONFIG_DIR, 'program_setting.conf')
         vote_conf_path = os.path.join(CONFIG_DIR, 'vote_setting.conf')
         
@@ -2211,29 +2370,28 @@ class App(tk.Tk):
                         if "login_type:::" in line: login_type = line.split(":::")[1]
                         if "disclaimer_agreed:::" in line: disclaimer_agreed = (line.split(":::")[1].strip() == 'True') 
                         if "main_window_geom:::" in line: main_window_geom = line.split(":::")[1].strip()
+                        if "ui_geom_ver:::" in line:
+                            try: ui_geom_ver = int(line.split(":::")[1].strip())
+                            except: pass
                         if "disc_window_geom:::" in line: disc_window_geom = line.split(":::")[1].strip()
                         if "join_draw:::" in line: join_draw = (line.split(":::")[1].strip() == 'True')
                         if "ignore_update_until:::" in line: ignore_update_until = float(line.split(":::")[1])
-                        if "pane_sash_pos:::" in line: pane_sash_pos = int(line.split(":::")[1]) # <--- 新增讀取
+                        if "pane_sash_pos:::" in line: pane_sash_pos = int(line.split(":::")[1])
                         if "browser_choice:::" in line: browser_choice = line.split(":::")[1].strip()
-                        if "last_selected_site:::" in line: last_selected_site = line.split(":::")[1].strip() # <--- 讀取上次記憶網頁
-                        # --- 修改段落 1：支援讀取加密後的網站/帳密清單 ---
+                        if "last_selected_site:::" in line: last_selected_site = line.split(":::")[1].strip()
                         if "saved_sites_enc:::" in line: 
                             try:
                                 dec = decrypt_data(line.split(":::")[1])
                                 if dec: saved_sites = json.loads(dec)
                             except: pass
                         elif "saved_sites:::" in line: 
-                            # 舊版未加密相容性處理
                             try: saved_sites = json.loads(line.split(":::")[1])
                             except: saved_sites = {}
-                        # ----------------------------------------------------
                         if "user_accounts:::" in line:
                             try:
                                 dec = decrypt_data(line.split(":::")[1])
                                 if dec: user_accounts = json.loads(dec)
                             except: pass
-                        # 舊版資料相容性轉換
                         if "shareholderIDs:::" in line and not user_accounts: 
                             try:
                                 dec = decrypt_data(line.split(":::")[1])
@@ -2264,9 +2422,9 @@ class App(tk.Tk):
         self.browser_choice_var = tk.StringVar(value=browser_choice)
 
     def save_config(self):
-        global vote_speed, shot_speed, screenshot_mode, login_type, disclaimer_agreed, main_window_geom, disc_window_geom, join_draw, ignore_update_until, saved_sites, browser_choice, last_selected_site, pane_sash_pos
+        global vote_speed, shot_speed, screenshot_mode, name_source_mode, login_type, disclaimer_agreed, main_window_geom, disc_window_geom, join_draw, ignore_update_until, saved_sites, browser_choice, last_selected_site, pane_sash_pos, ui_geom_ver
         
-        # 🟢 在儲存前，主動抓取最新的視窗大小與左右分隔線位置
+        ui_geom_ver = UI_GEOM_VERSION
         try:
             main_window_geom = self.geometry()
             if hasattr(self, 'pane'):
@@ -2285,7 +2443,6 @@ class App(tk.Tk):
             join_draw = self.join_draw_var.get() 
             browser_choice = self.browser_choice_var.get() 
             
-            # 取得最後選擇的網頁
             if hasattr(self, 'selected_site'):
                 last_selected_site = self.selected_site.get()
                 
@@ -2299,87 +2456,113 @@ class App(tk.Tk):
                 f.write(f"login_type:::{login_type}\n")
                 f.write(f"disclaimer_agreed:::{disclaimer_agreed}\n") 
                 f.write(f"main_window_geom:::{main_window_geom}\n")
+                f.write(f"ui_geom_ver:::{UI_GEOM_VERSION}\n")
                 f.write(f"disc_window_geom:::{disc_window_geom}\n")
                 f.write(f"join_draw:::{join_draw}\n")
                 f.write(f"ignore_update_until:::{ignore_update_until}\n")
-                f.write(f"pane_sash_pos:::{pane_sash_pos}\n") # <--- 新增寫入
+                f.write(f"pane_sash_pos:::{pane_sash_pos}\n")
                 f.write(f"browser_choice:::{browser_choice}\n") 
-                f.write(f"last_selected_site:::{last_selected_site}\n") # <--- 寫入記憶
-                # --- 修改段落 2：將網站與 5205 帳密整包加密寫入 ---
+                f.write(f"last_selected_site:::{last_selected_site}\n")
                 encrypted_sites = encrypt_data(json.dumps(saved_sites, ensure_ascii=False))
                 f.write(f"saved_sites_enc:::{encrypted_sites}\n")
-                # --------------------------------------------------
-                
-                # 改為加密儲存 JSON 格式的 user_accounts
                 encrypted_acc = encrypt_data(json.dumps(user_accounts, ensure_ascii=False))
                 f.write(f"user_accounts:::{encrypted_acc}\n")
                 f.write("hash:::SECURE_ENCRYPTED_V4\n")
             log_msg("設定已儲存。")
         except Exception as e: log_msg(f"儲存設定失敗: {e}")
     
-
     # 速率微調輔助函數
     def _adj_val(self, var, delta):
         try:
-            # 取得當前數值，若為空或非數字則預設為 1.0
             curr_val = float(var.get()) if var.get() else 1.0
-            # 四捨五入到小數點後第一位，避免浮點數運算誤差 (如 1.2000000000000002)
             new_val = round(curr_val + delta, 1)
-            # 設定最低門檻 0.1，防止數值歸零或變成負數
             if new_val < 0.1: new_val = 0.1
             var.set(str(new_val))
         except ValueError:
-            # 如果使用者手動輸入了非數字，點擊按鈕時不作動或可重設為 1.0
             pass
 
-    def build_user_checklist(self, parent, vars_dict, select_all=True):
-        container = ttk.Frame(parent)
+    def build_user_checklist(self, parent, vars_dict, select_all=True, count_label=None):
+        container = RoundedBox(
+            parent,
+            radius=10,
+            outer_bg=THEME["card_bg"],
+            fill=THEME["subtle_bg"],
+            border=THEME["card_border"],
+            pad_x=9,
+            pad_y=6,
+        )
         container.pack(fill="both", expand=True)
+        box = container.inner
+
+        top_bar = tk.Frame(box, bg=THEME["subtle_bg"])
+        top_bar.pack(fill="x", pady=(0, 4))
 
         select_all_var = tk.BooleanVar(value=select_all)
+
+        def _update_badge():
+            total = len(vars_dict)
+            checked = sum(1 for v in vars_dict.values() if v.get())
+            if count_label is not None:
+                count_label.configure(text=f"已選 {checked} / {total} 位")
+            if total > 0:
+                select_all_var.set(checked == total)
+
         def toggle_all():
             state = select_all_var.get()
-            for v in vars_dict.values(): v.set(state)
+            for v in vars_dict.values():
+                v.set(state)
+            _update_badge()
 
-        tk.Checkbutton(container, text="全選", variable=select_all_var, command=toggle_all, bg='#E8E8E8', activebackground='#E8E8E8', selectcolor='#FFFFFF').pack(anchor="w", pady=(0, 2))
+        tk.Checkbutton(
+            top_bar,
+            text="全選",
+            variable=select_all_var,
+            command=toggle_all,
+            bg=THEME["subtle_bg"],
+            activebackground=THEME["subtle_bg"],
+            fg=THEME["text"],
+            activeforeground=THEME["text"],
+            selectcolor=THEME["card_bg"],
+            font=F_BOLD,
+            relief="flat",
+            bd=0,
+            highlightthickness=0,
+            cursor="hand2",
+        ).pack(side="left")
 
-        base_frame = tk.Frame(container, bg='#E8E8E8')
+        tk.Frame(box, bg=THEME["card_border"], height=1).pack(fill="x", pady=(0, 4))
+
+        base_frame = tk.Frame(box, bg=THEME["subtle_bg"])
         base_frame.pack(fill="both", expand=True)
 
-        scrollbar = ttk.Scrollbar(base_frame, orient="vertical")
-        # 高度稍微加高到 60，避免太扁卡住
-        canvas = tk.Canvas(base_frame, height=30, bg='#E8E8E8', highlightthickness=0, yscrollcommand=scrollbar.set)
+        scrollbar = ttk.Scrollbar(base_frame, orient="vertical", style="Modern.Vertical.TScrollbar")
+        canvas = tk.Canvas(base_frame, height=30, bg=THEME["subtle_bg"], highlightthickness=0, bd=0, yscrollcommand=scrollbar.set)
         scrollbar.config(command=canvas.yview)
         
-        scrollable_frame = ttk.Frame(canvas)
-        
+        scrollable_frame = tk.Frame(canvas, bg=THEME["subtle_bg"])
         scrollable_frame._canvas = canvas
         scrollable_frame._scrollbar = scrollbar
+        scrollable_frame._update_badge = _update_badge
+        scrollable_frame._select_all_var = select_all_var
 
         scrollable_frame.bind("<Configure>", lambda e: canvas.configure(scrollregion=canvas.bbox("all")))
         canvas.create_window((0, 0), window=scrollable_frame, anchor="nw")
 
-        # --- 新增：滑鼠滾輪支援 ---
         def _on_mousewheel(event):
-            # 判斷滾輪方向進行捲動
-            canvas.yview_scroll(int(-1 * (event.delta / 120)), "units")
+            if scrollbar.winfo_ismapped():
+                canvas.yview_scroll(int(-1 * (event.delta / 120)), "units")
+                return "break"
         
-        # 滑鼠移入區塊時綁定滾輪，移出時解除，避免影響整個視窗
         canvas.bind('<Enter>', lambda e: canvas.bind_all("<MouseWheel>", _on_mousewheel))
         canvas.bind('<Leave>', lambda e: canvas.unbind_all("<MouseWheel>"))
-        # -------------------------
 
-        # 確保捲軸排版正確
         scrollbar.pack(side="right", fill="y")
         canvas.pack(side="left", fill="both", expand=True)
-        
-        # 預設先隱藏捲軸，交由後續動態判斷
         scrollbar.pack_forget()
         
         return scrollable_frame
 
     def refresh_user_lists(self):
-        # 清除現有清單
         for w in self.auto_scroll_frame.winfo_children(): w.destroy()
         for w in self.single_scroll_frame.winfo_children(): w.destroy()
         for w in self.revoke_scroll_frame.winfo_children(): w.destroy()
@@ -2388,64 +2571,75 @@ class App(tk.Tk):
         self.check_vars_single.clear()
         self.check_vars_revoke.clear()
 
-        # 重新生成檢查框 (改用 grid 橫向排列，節省垂直空間)
-        max_cols = 5 # 每行最多顯示 5 個帳號 (超過自動換行)
-        col_idx = 0
-        row_idx = 0
+        frames = (
+            (self.auto_scroll_frame, self.check_vars_auto),
+            (self.single_scroll_frame, self.check_vars_single),
+            (self.revoke_scroll_frame, self.check_vars_revoke),
+        )
 
-        for acc in user_accounts:
-            uid = acc['id']
-            disp_text = f"{acc['name']}"
+        if not user_accounts:
+            for frame, _ in frames:
+                tk.Label(
+                    frame,
+                    text="尚未新增帳號，請至「設定」分頁新增或從 Excel 匯入",
+                    font=F_BODY,
+                    bg=THEME["subtle_bg"],
+                    fg=THEME["text_muted"],
+                ).grid(row=0, column=0, padx=4, pady=4, sticky="w")
+        else:
+            max_cols = 4
+            col_idx = 0
+            row_idx = 0
+            for acc in user_accounts:
+                uid = acc['id']
+                disp_text = f"{acc['name']}"
+                for frame, var_dict in frames:
+                    var_dict[uid] = tk.BooleanVar(value=True)
+                    tk.Checkbutton(
+                        frame,
+                        text=disp_text,
+                        variable=var_dict[uid],
+                        command=frame._update_badge,
+                        bg=THEME["subtle_bg"],
+                        activebackground=THEME["subtle_bg"],
+                        fg=THEME["text"],
+                        activeforeground=THEME["primary"],
+                        selectcolor=THEME["card_bg"],
+                        font=F_BODY,
+                        relief="flat",
+                        bd=0,
+                        highlightthickness=0,
+                        cursor="hand2",
+                    ).grid(row=row_idx, column=col_idx, padx=(0, 14), pady=2, sticky="w")
+                col_idx += 1
+                if col_idx >= max_cols:
+                    col_idx = 0
+                    row_idx += 1
 
-            self.check_vars_auto[uid] = tk.BooleanVar(value=True)
-            self.check_vars_single[uid] = tk.BooleanVar(value=True)
-            self.check_vars_revoke[uid] = tk.BooleanVar(value=True)
-
-            tk.Checkbutton(self.auto_scroll_frame, text=disp_text, variable=self.check_vars_auto[uid], bg='#E8E8E8', activebackground='#E8E8E8', selectcolor='#FFFFFF').grid(row=row_idx, column=col_idx, padx=(0, 15), pady=1, sticky="w")
-            tk.Checkbutton(self.single_scroll_frame, text=disp_text, variable=self.check_vars_single[uid], bg='#E8E8E8', activebackground='#E8E8E8', selectcolor='#FFFFFF').grid(row=row_idx, column=col_idx, padx=(0, 15), pady=1, sticky="w")
-            tk.Checkbutton(self.revoke_scroll_frame, text=disp_text, variable=self.check_vars_revoke[uid], bg='#E8E8E8', activebackground='#E8E8E8', selectcolor='#FFFFFF').grid(row=row_idx, column=col_idx, padx=(0, 15), pady=1, sticky="w")
-            
-            col_idx += 1
-            if col_idx >= max_cols:
-                col_idx = 0
-                row_idx += 1
-
-        
-        # 檢查並隱藏/顯示捲軸的輔助函式
+        rows = max(1, (len(user_accounts) + 3) // 4)
         def update_scroll_visibility(frame):
-            frame.update_idletasks() # 強制計算目前內容高度
             canvas = frame._canvas
             scrollbar = frame._scrollbar
-            # 取得內容實際需要的總高度
-            req_h = frame.winfo_reqheight()
-            
-            # --- 💡 彈性高度魔法 ---
-            # 假設一行約 32 像素，兩行約 62 像素
-            if req_h <= 35:
-                # 只有一行：畫布縮小到剛好容納一行
-                new_h = req_h if req_h > 10 else 32
+            if rows <= 1:
+                new_h = 30
                 scrollbar.pack_forget()
-            elif req_h <= 65:
-                # 有兩行：畫布撐開到剛好容納兩行
-                new_h = req_h
+            elif rows == 2:
+                new_h = 58
                 scrollbar.pack_forget()
             else:
-                # 超過兩行：畫布固定在兩行的高度 (65)，並顯示捲軸
-                new_h = 65
+                new_h = 64
                 scrollbar.pack(side="right", fill="y")
-            
-            # 套用新高度
             canvas.config(height=new_h)
+            frame._update_badge()
 
-        # 針對三個頁面的清單執行捲軸判斷
-        update_scroll_visibility(self.auto_scroll_frame)
-        update_scroll_visibility(self.single_scroll_frame)
-        update_scroll_visibility(self.revoke_scroll_frame)
+        for frame, _ in frames:
+            update_scroll_visibility(frame)
 
-        # 更新設定頁面的樹狀表
-        for item in self.user_tree.get_children(): self.user_tree.delete(item)
-        for acc in user_accounts:
-            self.user_tree.insert("", "end", values=(acc['name'], acc['id'], acc['login_type']))
+        for item in self.user_tree.get_children():
+            self.user_tree.delete(item)
+        for idx, acc in enumerate(user_accounts):
+            tag = "even" if idx % 2 == 0 else "odd"
+            self.user_tree.insert("", "end", values=(acc['name'], acc['id'], acc['login_type']), tags=(tag,))
             
     def add_or_update_user(self):
         name = self.entry_uname.get().strip()
@@ -2456,13 +2650,11 @@ class App(tk.Tk):
             messagebox.showwarning("提示", "姓名與身分證不能空白！")
             return
         
-        # 1. 檢查防呆：確保「姓名」沒有和「其他身分證」的帳號重複
         for acc in user_accounts:
             if acc['id'] != uid and acc['name'] == name:
                 messagebox.showerror("錯誤", f"姓名「{name}」已存在於其他帳號中，請使用不同的名稱！")
                 return
 
-        # 2. 檢查身分證是否已經存在
         target_idx = -1
         for i, acc in enumerate(user_accounts):
             if acc['id'] == uid:
@@ -2470,21 +2662,16 @@ class App(tk.Tk):
                 break
                 
         if target_idx != -1:
-            # 身分證已存在 -> 彈出視窗詢問是否覆蓋
             old_name = user_accounts[target_idx]['name']
             if not messagebox.askyesno("重複確認", f"身分證「{uid}」已經存在 (原姓名：{old_name})。\n\n請問是否要覆蓋更新此帳號的資料？"):
-                return # 選擇「否」就直接中斷，不儲存
-                
-            # 選擇「是」，進行覆蓋更新
+                return
             user_accounts[target_idx]['name'] = name
             user_accounts[target_idx]['login_type'] = login
             log_msg(f"✅ 已更新帳號資料: {name} ({uid})")
         else:
-            # 找不到一樣的身分證 -> 直接作為新帳號加入
             user_accounts.append({'name': name, 'id': uid, 'login_type': login})
             log_msg(f"✅ 已新增帳號: {name} ({uid})")
             
-        # 存檔、刷新介面並清空輸入框
         self.save_config()
         self.refresh_user_lists()
         self.entry_uname.delete(0, tk.END)
@@ -2494,11 +2681,9 @@ class App(tk.Tk):
         selected = self.user_tree.selection()
         if not selected: return
         
-        # 關鍵修正：加上 str() 強制轉回字串，避免純數字帳號(如 1111) 被 tkinter 轉成整數導致比對失敗
         uid = str(self.user_tree.item(selected[0])['values'][1])
         
         global user_accounts
-        # 重新過濾名單，把符合該 id 的帳號排除
         user_accounts = [acc for acc in user_accounts if str(acc['id']) != uid]
         
         self.save_config()
@@ -2507,38 +2692,45 @@ class App(tk.Tk):
 
     def generate_excel_template(self):
         try:
-            # 定義標準欄位與兩筆範例資料
-            data = {
-                '姓名': ['王小明', '陳大同','張小花'],
-                '身分證': ['A123456789', 'B987654321','F129999950'],
-                '登入方式': ['券商網路下單憑證', '自然人憑證','行動自然人憑證']
-            }
-            df = pd.DataFrame(data)
-            
-            # 預設儲存到與程式相同的資料夾
+            import openpyxl
+            from openpyxl.styles import Font, PatternFill, Alignment
+
+            headers = ['姓名', '身分證', '登入方式']
+            rows_data = [
+                ['王小明', 'A123456789', '券商網路下單憑證'],
+                ['陳大同', 'B987654321', '自然人憑證'],
+                ['張小花', 'F129999950', '行動自然人憑證'],
+            ]
             save_path = os.path.join(get_executable_dir(), "帳號匯入範本.xlsx")
-            
-            # --- 使用 ExcelWriter 寫入並自動調整欄寬 ---
-            with pd.ExcelWriter(save_path, engine='openpyxl') as writer:
-                df.to_excel(writer, index=False, sheet_name='匯入範本')
-                worksheet = writer.sheets['匯入範本']
-                
-                # 針對每一欄計算最大長度並設定欄寬
-                for i, col in enumerate(df.columns):
-                    # 取得該欄資料與標題的最大字元數
-                    max_len = max(df[col].astype(str).map(len).max(), len(str(col)))
-                    # 設定欄寬 (因為中文字在 Excel 裡比較寬，所以字元數乘上 2.2 倍加上一點緩衝空間)
-                    worksheet.column_dimensions[chr(65 + i)].width = max_len * 2.2 + 2
-            # ------------------------------------------
-            
+
+            wb = openpyxl.Workbook()
+            ws = wb.active
+            ws.title = '匯入範本'
+            ws.append(headers)
+            for r in rows_data:
+                ws.append(r)
+
+            header_fill = PatternFill(start_color="EFF6FF", end_color="EFF6FF", fill_type="solid")
+            header_font = Font(bold=True, color="1E293B")
+            for cell in ws[1]:
+                cell.font = header_font
+                cell.fill = header_fill
+                cell.alignment = Alignment(horizontal="left", vertical="center")
+
+            for i, col in enumerate(headers):
+                max_len = max([len(str(col))] + [len(str(r[i])) for r in rows_data])
+                ws.column_dimensions[chr(65 + i)].width = max_len * 2.2 + 2
+
+            wb.save(save_path)
+            wb.close()
+
             messagebox.showinfo("成功", f"空白範本已產生！\n\n檔案位置：\n{save_path}")
             log_msg("📄 已自動產生 Excel 匯入範本")
             
         except Exception as e:
-            messagebox.showerror("錯誤", f"產生範本時發生錯誤:\n{e}\n\n(請確認環境是否有安裝 pandas 與 openpyxl 套件)")
+            messagebox.showerror("錯誤", f"產生範本時發生錯誤:\n{e}\n\n(請確認環境是否有安裝 openpyxl 套件)")
 
     def import_from_excel(self):
-        # 1. 跳出檔案選擇視窗
         file_path = filedialog.askopenfilename(
             title="選擇 Excel 檔案",
             filetypes=[("Excel 檔案", "*.xlsx *.xls"), ("所有檔案", "*.*")]
@@ -2547,58 +2739,85 @@ class App(tk.Tk):
             return
 
         try:
-            # 2. 讀取 Excel 檔案
-            df = pd.read_excel(file_path)
-            
+            def _cell_str(val):
+                if val is None:
+                    return ""
+                if isinstance(val, float):
+                    if val != val:  # NaN
+                        return ""
+                    if val.is_integer():
+                        return str(int(val))
+                s = str(val).strip()
+                return "" if s.lower() == "nan" else s
+
+            rows = []
+            ext = os.path.splitext(file_path)[1].lower()
+            if ext == ".xls":
+                import xlrd
+                wb = xlrd.open_workbook(file_path)
+                sheet = wb.sheet_by_index(0)
+                for r_idx in range(sheet.nrows):
+                    rows.append([sheet.cell_value(r_idx, c_idx) for c_idx in range(sheet.ncols)])
+            else:
+                import openpyxl
+                wb = openpyxl.load_workbook(file_path, read_only=True, data_only=True)
+                try:
+                    ws = wb.active
+                    for row in ws.iter_rows(values_only=True):
+                        rows.append(list(row))
+                finally:
+                    wb.close()
+
+            if not rows:
+                messagebox.showinfo("匯入成功", "Excel 檔案內無資料。")
+                return
+
+            first_row = [_cell_str(c) for c in rows[0]]
+            has_header = ("姓名" in first_row) or ("身分證" in first_row)
+            if has_header:
+                name_idx = first_row.index("姓名") if "姓名" in first_row else 0
+                uid_idx = first_row.index("身分證") if "身分證" in first_row else 1
+                login_idx = first_row.index("登入方式") if "登入方式" in first_row else (2 if len(first_row) > 2 else None)
+                data_rows = rows[1:]
+            else:
+                name_idx, uid_idx = 0, 1
+                login_idx = 2
+                data_rows = rows
+
             imported_count = 0
             updated_count = 0
-            
-            # 3. 逐行解析資料
-            for index, row in df.iterrows():
-                try:
-                    # 支援兩種模式：有標題(姓名,身分證,登入方式) 或 無標題直接抓前三欄
-                    name = str(row['姓名']).strip() if '姓名' in df.columns else str(row.iloc[0]).strip()
-                    uid = str(row['身分證']).strip().upper() if '身分證' in df.columns else str(row.iloc[1]).strip().upper()
-                    
-                    # 處理登入方式 (若無此欄位則預設為第一個)
-                    if '登入方式' in df.columns:
-                        login = str(row['登入方式']).strip()
-                    elif len(df.columns) > 2:
-                        login = str(row.iloc[2]).strip()
-                    else:
-                        login = "券商網路下單憑證"
+            valid_logins = ["券商網路下單憑證", "自然人憑證", "行動自然人憑證"]
+            global user_accounts
 
-                except IndexError:
-                    continue # 欄位數量不足，跳過此行
-                
-                # 排除空白或 nan 資料
-                if not name or not uid or pd.isna(name) or pd.isna(uid) or name == 'nan' or uid == 'NAN':
+            for row in data_rows:
+                if not row or len(row) <= max(name_idx, uid_idx):
                     continue
-                    
-                # 驗證登入方式是否合法，不合法直接給預設值
-                valid_logins = ["券商網路下單憑證", "自然人憑證", "行動自然人憑證"]
+                name = _cell_str(row[name_idx])
+                uid = _cell_str(row[uid_idx]).upper()
+                if not name or not uid:
+                    continue
+
+                if login_idx is not None and len(row) > login_idx:
+                    login = _cell_str(row[login_idx])
+                else:
+                    login = "券商網路下單憑證"
                 if login not in valid_logins:
                     login = "券商網路下單憑證"
 
-                global user_accounts
-                # 4. 檢查是否已存在 (以身分證為準)
                 target_idx = -1
                 for i, acc in enumerate(user_accounts):
                     if acc['id'] == uid:
                         target_idx = i
                         break
-                        
+
                 if target_idx != -1:
-                    # 存在則覆蓋更新
                     user_accounts[target_idx]['name'] = name
                     user_accounts[target_idx]['login_type'] = login
                     updated_count += 1
                 else:
-                    # 不存在則新增
                     user_accounts.append({'name': name, 'id': uid, 'login_type': login})
                     imported_count += 1
 
-            # 5. 存檔與重整 UI
             self.save_config()
             self.refresh_user_lists()
             
@@ -2610,389 +2829,72 @@ class App(tk.Tk):
             messagebox.showerror("匯入失敗", f"讀取 Excel 時發生錯誤:\n{e}\n\n請確認檔案格式是否正確。")
             log_msg(f"❌ Excel 匯入失敗: {e}")
         
+    def _copy_to_clipboard(self, text, notice="已複製到剪貼簿"):
+        try:
+            self.clipboard_clear()
+            self.clipboard_append(text)
+            self.update_idletasks()
+            log_msg(f"📋 {notice}")
+        except Exception:
+            pass
+
+    def _open_path_in_explorer(self, path):
+        try:
+            if not os.path.exists(path):
+                os.makedirs(path)
+            subprocess.Popen(f'explorer "{os.path.abspath(path)}"')
+        except Exception as e:
+            log_msg(f"開啟資料夾失敗: {e}")
+
+    def _clear_log_console(self):
+        if hasattr(self, "_stdout_redirector"):
+            self._stdout_redirector.clear_queue()
+        if hasattr(self, "_stderr_redirector"):
+            self._stderr_redirector.clear_queue()
+        self.log_text.configure(state="normal")
+        self.log_text.delete("1.0", tk.END)
+        self.log_text.configure(state="disabled")
+
+    def _copy_log_console(self):
+        content = self.log_text.get("1.0", tk.END).strip()
+        if content:
+            self._copy_to_clipboard(content, "已複製執行日誌到剪貼簿")
+
+    def _restore_sash_pos(self):
+        try:
+            total_w = self.pane.winfo_width()
+            if total_w <= 1:
+                total_w = self.winfo_width() - 24
+            if total_w > 400:
+                if (not getattr(self, "_upgrading_geom", False)) and 280 <= pane_sash_pos <= total_w - 220:
+                    self.pane.sashpos(0, pane_sash_pos)
+                else:
+                    self.pane.sashpos(0, int(total_w * DEFAULT_SASH_RATIO))
+        except Exception:
+            pass
+
     def create_widgets(self):
-        main_container = ttk.Frame(self, padding="10")
-        main_container.pack(fill="both", expand=True)
-        
-        # ==========================================
-        # 🌟 PanedWindow (分隔面板) 
-        # ==========================================
-        self.pane = ttk.PanedWindow(main_container, orient=tk.HORIZONTAL)
-        self.pane.pack(fill="both", expand=True)
-        
-        left_frame = ttk.Frame(self.pane)
-        right_frame = ttk.Frame(self.pane)
-        
-        # ⚠️ 關鍵修正 1：左側 weight 設為 0，右側 weight 設為 1
-        # 這樣左側就會變成「固定寬度 (由記憶決定)」，不會被系統強制比例洗掉！
-        self.pane.add(left_frame, weight=1)
-        self.pane.add(right_frame, weight=1)
-               
-        right_content = ttk.Frame(right_frame, padding=(10, 0, 0, 0))
-        right_content.pack(fill="both", expand=True)
-
-        tab_control = ttk.Notebook(left_frame)
-        
-        tab1 = ttk.Frame(tab_control, padding="10")
-        tab2 = ttk.Frame(tab_control, padding="10") 
-        tab3 = ttk.Frame(tab_control, padding="10")
-        tab4 = ttk.Frame(tab_control, padding="10") 
-        tab5 = ttk.Frame(tab_control, padding="10")
-        
-        tab_control.add(tab1, text='  自動任務  ')
-        tab_control.add(tab2, text='  撤銷與 E-Gift  ') # <--- 改成這個
-        tab_control.add(tab3, text='  設定  ')
-        tab_control.add(tab4, text='  系統資訊  ') 
-        tab_control.add(tab5, text='  網址管理  ')
-
-        tab_control.pack(side="top", expand=True, fill="both")
-
-        # ==========================================
-        # 🌟 執行狀態框 
-        # ==========================================
-        self.frame_log = ttk.LabelFrame(right_content, text=" 執行狀態 ")
-        self.frame_log.pack(fill="both", expand=True)
-        self.log_text = scrolledtext.ScrolledText(self.frame_log, width=50, state='disabled', font=('Consolas', 9), bg='#ffffff', fg='#333333')
-        self.log_text.pack(expand=True, fill="both", padx=5, pady=5)
-        
-
-        # ==========================================
-        # === Tab 1: 自動任務 ===
-        # ==========================================
-        self.check_vars_auto = {}
-        self.check_vars_single = {}
-        self.check_vars_revoke = {}
-
-        frame_mode = ttk.LabelFrame(tab1, text=" 自動化小幫手 ")
-        frame_mode.pack(fill="x", pady=(5, 5), ipady=5)
-        
-        ttk.Label(frame_mode, text="說明: 勾選要處理的帳號，程式會自動幫您完成投票與截圖存檔！", wraplength=360).pack(padx=10, pady=(5,0), anchor="w")
-        
-        list_container1 = ttk.Frame(frame_mode)
-        list_container1.pack(fill="x", padx=10, pady=2)
-        self.auto_scroll_frame = self.build_user_checklist(list_container1, self.check_vars_auto)
-
-        btn_mode1 = ttk.Button(frame_mode, text="啟動程式", style='Action.TButton', command=self.start_mode_1, cursor="hand2")
-        btn_mode1.pack(fill="x", padx=15, pady=5)
-        
-        frame_mode2 = ttk.LabelFrame(tab1, text=" 單筆補圖工具 ")
-        frame_mode2.pack(fill="x", pady=5, ipady=5)
-        
-        ttk.Label(frame_mode2, text="勾選補圖帳號:").pack(anchor="w", padx=10)
-        list_container2 = ttk.Frame(frame_mode2)
-        list_container2.pack(fill="x", padx=10, pady=2)
-        self.single_scroll_frame = self.build_user_checklist(list_container2, self.check_vars_single)
-
-        grid_frame = ttk.Frame(frame_mode2)
-        grid_frame.pack(fill="x", padx=10, pady=5)
-        
-        ttk.Label(grid_frame, text="股票代號:\n(可貼上Excel欄位\n或用逗號區隔)").grid(row=0, column=0, padx=5, pady=5, sticky="nw")
-        text_frame = ttk.Frame(grid_frame)
-        text_frame.grid(row=0, column=1, padx=5, pady=5, sticky="ew")
-        
-        self.stock_list_entry = tk.Text(text_frame, width=20, height=3, font=('Microsoft JhengHei', 10))
-        self.stock_list_entry.pack(side="left", fill="both", expand=True)
-        # 🌟 智慧捲軸機制 (單筆補圖)
-        scrollbar1 = ttk.Scrollbar(text_frame, orient="vertical", command=self.stock_list_entry.yview)
-        self.stock_list_entry.configure(yscrollcommand=scrollbar1.set)
-        
-        def auto_hide_scrollbar1(event):
-            # 判斷文字總行數是否超過設定的 height(3)，超過就顯示捲軸
-            if float(self.stock_list_entry.index('end-1c').split('.')[0]) > 3:
-                scrollbar1.pack(side="right", fill="y")
-            else:
-                scrollbar1.pack_forget()
-        self.stock_list_entry.bind('<KeyRelease>', auto_hide_scrollbar1)
-
-        grid_frame.columnconfigure(1, weight=1)
-        
-        btn_mode2 = ttk.Button(frame_mode2, text="執行單筆補圖", style='Normal.TButton', command=self.start_mode_2, cursor="hand2")
-        btn_mode2.pack(fill="x", padx=15, pady=5)
-        
-        # ==========================================
-        # === Tab 1 新增: 後續動作區 ===
-        # ==========================================
-        frame_post_action = ttk.LabelFrame(tab1, text=" 任務完成後動作 ")
-        frame_post_action.pack(fill="x", pady=(0, 5), ipady=5, padx=2)
-
-        action_inner = ttk.Frame(frame_post_action)
-        action_inner.pack(fill="x", padx=10, pady=5)
-        
-        ttk.Label(action_inner, text="選擇使用的瀏覽器:").grid(row=0, column=0, padx=5, pady=5, sticky="w")
-        browser_frame = ttk.Frame(action_inner)
-        browser_frame.grid(row=0, column=1, padx=5, pady=5, sticky="w")
-        ttk.Radiobutton(browser_frame, text="Edge", variable=self.browser_choice_var, value="Edge").pack(side="left", padx=(0, 15))
-        ttk.Radiobutton(browser_frame, text="Chrome", variable=self.browser_choice_var, value="Chrome").pack(side="left")
-
-        pop_bg = '#DCDCDC'
-        combo_row_frame = tk.Frame(action_inner, bg=pop_bg, padx=5, pady=4)
-        combo_row_frame.grid(row=1, column=0, columnspan=2, sticky="ew", pady=5)
-
-        tk.Label(combo_row_frame, text="✨ 任務完畢後開啟:", bg=pop_bg, font=('Microsoft JhengHei', 10, 'bold'), fg='#000000').pack(side="left", padx=5)
-        
-        self.selected_site = tk.StringVar(value=last_selected_site)
-        self.site_combo = ttk.Combobox(combo_row_frame, textvariable=self.selected_site, state="readonly", width=18)
-        self.site_combo.pack(side="left", padx=5, fill="x", expand=True)
-        
-        action_inner.columnconfigure(1, weight=1)
-        
-        # ==========================================
-        # === Tab 2: 撤銷投票 ===
-        # ==========================================
-        frame_revoke = ttk.LabelFrame(tab2, text=" 撤銷投票小幫手 ")
-        frame_revoke.pack(fill="x", pady=5, ipady=5)
-        
-        ttk.Label(frame_revoke, text="勾選撤銷帳號:").pack(anchor="w", padx=10, pady=(5,0))
-        list_container3 = ttk.Frame(frame_revoke)
-        list_container3.pack(fill="x", padx=10, pady=2)
-        self.revoke_scroll_frame = self.build_user_checklist(list_container3, self.check_vars_revoke)
-
-        r_grid = ttk.Frame(frame_revoke)
-        r_grid.pack(fill="x", padx=10, pady=5)
-        
-        ttk.Label(r_grid, text="撤銷模式:").grid(row=1, column=0, padx=5, pady=7, sticky="nw")
-        mode_frame = ttk.Frame(r_grid)
-        mode_frame.grid(row=1, column=1, padx=5, pady=5, sticky="w", columnspan=2)
-        ttk.Radiobutton(mode_frame, text="指定代號", variable=self.revoke_mode_var, value="specific").pack(side="left", padx=(0, 10))
-        ttk.Radiobutton(mode_frame, text="全部", variable=self.revoke_mode_var, value="all").pack(side="left")
-        
-        ttk.Label(r_grid, text="指定股票代號:\n(全部撤銷免填)").grid(row=2, column=0, padx=5, pady=8, sticky="nw")
-        r_text_frame = ttk.Frame(r_grid)
-        r_text_frame.grid(row=2, column=1, padx=6, pady=5, sticky="ew")
-        
-        self.revoke_stock_list = tk.Text(r_text_frame, width=20, height=4, font=('Microsoft JhengHei', 10))
-        self.revoke_stock_list.pack(side="left", fill="both", expand=True)
-        # 🌟 智慧捲軸機制 (撤銷投票)
-        r_scroll = ttk.Scrollbar(r_text_frame, orient="vertical", command=self.revoke_stock_list.yview)
-        self.revoke_stock_list.configure(yscrollcommand=r_scroll.set)
-        
-        def auto_hide_scrollbar_r(event):
-            # 判斷文字總行數是否超過設定的 height(4)，超過就顯示捲軸
-            if float(self.revoke_stock_list.index('end-1c').split('.')[0]) > 4:
-                r_scroll.pack(side="right", fill="y")
-            else:
-                r_scroll.pack_forget()
-        self.revoke_stock_list.bind('<KeyRelease>', auto_hide_scrollbar_r)
-        
-        r_grid.columnconfigure(1, weight=1)
-        # 🟢 請在這裡加入這兩行程式碼（新增撤銷按鈕） 🟢
-        btn_mode3 = ttk.Button(frame_revoke, text="執行撤銷投票", style='Red.TButton', command=self.start_mode_3, cursor="hand2")
-        btn_mode3.pack(fill="x", padx=15, pady=(10, 15))
-        # ==========================================
-        # === 以下為 Tab 2 新增：E-Gift 手動掃描區 ===
-        # ==========================================
-        frame_egift = ttk.LabelFrame(tab2, text=" E-Gift 全面掃描工具 ")
-        frame_egift.pack(fill="x", pady=5, ipady=5)
-        
-        ttk.Label(frame_egift, text="掃描上方勾選帳號的 E-Gift 清單，並合併產出文字檔。").pack(anchor="w", padx=10, pady=5)
-        
-        btn_egift = ttk.Button(frame_egift, text="執行 E-Gift 掃描", style='Action.TButton', command=self.start_egift_scan, cursor="hand2")
-        btn_egift.pack(fill="x", padx=15, pady=5)
-        
-        # ==========================================
-        # === Tab 3: 設定 ===
-        # ==========================================
-        frame_setting = ttk.Frame(tab3)
-        frame_setting.pack(fill="both", expand=True, padx=10, pady=5)
-        
-        user_frame = ttk.LabelFrame(frame_setting, text=" 帳號明細管理 ")
-        user_frame.pack(fill="x", pady=2)
-
-        add_frame = ttk.Frame(user_frame)
-        add_frame.pack(fill="x", padx=5, pady=5)
-        
-        ttk.Label(add_frame, text="姓名:").grid(row=0, column=0, padx=2, pady=5, sticky="e")
-        self.entry_uname = ttk.Entry(add_frame, width=12)
-        self.entry_uname.grid(row=0, column=1, padx=2, pady=5, sticky="we")
-        
-        ttk.Label(add_frame, text="身分證:").grid(row=0, column=2, padx=2, pady=5, sticky="e")
-        self.entry_uid = ttk.Entry(add_frame, width=15)
-        self.entry_uid.grid(row=0, column=3, padx=2, pady=5, sticky="we")
-        
-        ttk.Label(add_frame, text="憑證:").grid(row=1, column=0, padx=2, pady=5, sticky="e")
-        login_types = ["券商網路下單憑證", "自然人憑證", "行動自然人憑證"]
-        self.combo_ulogin = ttk.Combobox(add_frame, values=login_types, state="readonly", width=18)
-        self.combo_ulogin.set("券商網路下單憑證")
-        self.combo_ulogin.grid(row=1, column=1, columnspan=2, padx=2, pady=5, sticky="we")
-        
-        ttk.Button(add_frame, text="儲存", command=self.add_or_update_user).grid(row=1, column=3, padx=5, pady=5, sticky="e")
-        
-        add_frame.columnconfigure(1, weight=1)
-        add_frame.columnconfigure(3, weight=1)
-
-        # 🌟 智慧捲軸機制 (帳號管理 Treeview)
-        tree_frame = ttk.Frame(user_frame)
-        tree_frame.pack(fill="x", padx=5, pady=2)
-        
-        cols = ("name", "id", "login")
-        self.user_tree = ttk.Treeview(tree_frame, columns=cols, show="headings", height=3)
-        self.user_tree.heading("name", text="姓名")
-        self.user_tree.heading("id", text="身分證")
-        self.user_tree.heading("login", text="登入方式")
-        self.user_tree.column("name", width=60)
-        self.user_tree.column("id", width=100)
-        self.user_tree.column("login", width=120)
-        
-        tree_scroll = ttk.Scrollbar(tree_frame, orient="vertical", command=self.user_tree.yview)
-        self.user_tree.configure(yscrollcommand=tree_scroll.set)
-        
-        self.user_tree.pack(side="left", fill="x", expand=True)
-        
-        # 覆寫 refresh_user_lists 來動態檢查此捲軸
-        original_refresh = self.refresh_user_lists
-        def wrapped_refresh():
-            original_refresh()
-            # Treeview 高度設定為 3，如果帳號數 > 3 顯示捲軸
-            if len(self.user_tree.get_children()) > 3:
-                tree_scroll.pack(side="right", fill="y")
-            else:
-                tree_scroll.pack_forget()
-        self.refresh_user_lists = wrapped_refresh
-
-        # 將「產生範本」、「匯入」與「刪除」按鈕包裝在一起，並排顯示
-        btn_action_frame = ttk.Frame(user_frame)
-        btn_action_frame.pack(anchor="e", padx=5, pady=(0,5))
-        
-        ttk.Button(btn_action_frame, text="產生匯入範本", command=self.generate_excel_template).pack(side="left", padx=5)
-        ttk.Button(btn_action_frame, text="從 EXCEL 匯入", command=self.import_from_excel, style='Action.TButton').pack(side="left", padx=5)
-        ttk.Button(btn_action_frame, text="刪除選取帳號", command=self.delete_selected_user, style='Red.TButton').pack(side="left", padx=5)
-
-        # 速度與進階設定
-        spd_frame = ttk.Frame(frame_setting)
-        spd_frame.pack(fill="x", pady=2)
-        
-        v_frame = ttk.Frame(spd_frame)
-        v_frame.pack(fill="x", pady=2)
-        ttk.Label(v_frame, text="投票速度：", width=10).pack(side="left")
-        ttk.Button(v_frame, text="-", width=2, command=lambda: self._adj_val(self.vote_speed_var, -0.1)).pack(side="left", fill="y", padx=2)
-        ttk.Entry(v_frame, textvariable=self.vote_speed_var, width=5, justify='center').pack(side="left", fill="y", ipady=2, padx=2)
-        ttk.Button(v_frame, text="+", width=2, command=lambda: self._adj_val(self.vote_speed_var, 0.1)).pack(side="left", fill="y", padx=2)
-
-        s_frame = ttk.Frame(spd_frame)
-        s_frame.pack(fill="x", pady=2)
-        ttk.Label(s_frame, text="截圖速度：", width=10).pack(side="left")
-        ttk.Button(s_frame, text="-", width=2, command=lambda: self._adj_val(self.shot_speed_var, -0.1)).pack(side="left", fill="y", padx=2)
-        ttk.Entry(s_frame, textvariable=self.shot_speed_var, width=5, justify='center').pack(side="left", fill="y", ipady=2, padx=2)
-        ttk.Button(s_frame, text="+", width=2, command=lambda: self._adj_val(self.shot_speed_var, 0.1)).pack(side="left", fill="y", padx=2)
-
-        file_frame = ttk.Frame(frame_setting)
-        file_frame.pack(fill="x", pady=2)
-        ttk.Label(file_frame, text="截圖存檔方式:").pack(anchor="w", pady=(0,2))
-        ttk.Radiobutton(file_frame, text="各帳號獨立資料夾", variable=self.screenshot_mode_var, value=1).pack(side="left", padx=(10, 5))
-        ttk.Radiobutton(file_frame, text="放一起(檔名含使用者名稱)", variable=self.screenshot_mode_var, value=2).pack(side="left")
-        # --- 新增：名稱來源設定 ---
-        name_frame = ttk.Frame(frame_setting)
-        name_frame.pack(fill="x", pady=2)
-        ttk.Label(name_frame, text="使用者名稱來源:").pack(anchor="w", pady=(0,2))
-        ttk.Radiobutton(name_frame, text="程式自訂名稱", variable=self.name_source_mode_var, value=1).pack(side="left", padx=(10, 5))
-        ttk.Radiobutton(name_frame, text="網頁實際戶名", variable=self.name_source_mode_var, value=2).pack(side="left")
-        # -------------------------
-
-        draw_frame = ttk.Frame(frame_setting)
-        draw_frame.pack(fill="x", pady=5)
-        tk.Checkbutton(draw_frame, text="遇到抽獎頁面時，暫停 5 分鐘讓我手動參加抽獎", variable=self.join_draw_var, bg='#E8E8E8', activebackground='#E8E8E8', font=('Microsoft JhengHei', 10), wraplength=360).pack(anchor="w")
-        
-        ttk.Button(frame_setting, text="儲存全部設定 (含加密)", style='Red.TButton', command=self.save_config, cursor="hand2").pack(pady=2, ipady=1, fill='x')
-        ttk.Button(frame_setting, text="檢查程式更新", style='Action.TButton', command=lambda: check_for_updates(auto=False)).pack(pady=2, ipady=1, fill='x')
-
-        # ==========================================
-        # === Tab 4: 系統資訊 ===
-        # ==========================================
-        frame_info = ttk.Frame(tab4)
-        frame_info.pack(fill="both", expand=True, padx=10, pady=12)
-
-        path_info_frame = ttk.LabelFrame(frame_info, text=" 📂 資料夾路徑 (可全選複製) ")
-        path_info_frame.pack(fill="x", pady=(0, 15))
-
-        ttk.Label(path_info_frame, text="設定檔記憶位置:", foreground="#555").pack(anchor="w", padx=10, pady=(5,0))
-        path_entry_conf = ttk.Entry(path_info_frame)
-        path_entry_conf.insert(0, CONFIG_DIR) 
-        path_entry_conf.configure(state="readonly") 
-        path_entry_conf.pack(fill="x", padx=10, pady=5)
-
-        ttk.Label(path_info_frame, text="截圖存檔位置:", foreground="#555").pack(anchor="w", padx=10, pady=(5,0))
-        path_entry_shot = ttk.Entry(path_info_frame)
-        abs_shot_path = os.path.abspath(base_path) 
-        path_entry_shot.insert(0, abs_shot_path)
-        path_entry_shot.configure(state="readonly")
-        path_entry_shot.pack(fill="x", padx=10, pady=(0,10))
-
-        disc_frame = ttk.LabelFrame(frame_info, text=" 📜 授權與聲明 ")
-        disc_frame.pack(fill="x", pady=(0, 5))
-        ttk.Label(disc_frame, text="本程式僅供個人輔助使用，無任何資料上傳行為。\n第一次啟動時已確認授權，您也可隨時重新閱讀。", justify="center", wraplength=320).pack(pady=10)
-        btn_disclaimer = ttk.Button(disc_frame, text="📝 重新閱讀免責聲明", command=lambda: self.show_disclaimer(force_show=True))
-        btn_disclaimer.pack(pady=(0, 10), ipadx=10)
-
-        # ==========================================
-        # === Tab 5: 網址管理 (含隱藏版 5205 功能) ===
-        # ==========================================
-        frame_url = ttk.Frame(tab5)
-        frame_url.pack(fill="both", expand=True, padx=10, pady=12)
-
-        manage_frame = ttk.LabelFrame(frame_url, text=" 📝 新增完成後開啟的網站(EX：零股寶） ")
-        manage_frame.pack(fill="x", pady=5, ipady=10)
-
-        grid_url = ttk.Frame(manage_frame)
-        grid_url.pack(fill="x", padx=10, pady=5)
-        
-        ttk.Label(grid_url, text="自訂名稱:").grid(row=0, column=0, padx=10, pady=5, sticky="w")
-        
-        # 綁定變數以監聽輸入內容 (隱藏版功能核心)
-        self.name_var = tk.StringVar()
-        self.name_var.trace("w", self.on_manage_name_change)
-        self.entry_name = ttk.Entry(grid_url, textvariable=self.name_var)
-        self.entry_name.grid(row=0, column=1, padx=10, pady=5, sticky="ew")
-
-        # 網址輸入框 (預設顯示)
-        self.label_url = ttk.Label(grid_url, text="網址 (URL):")
-        self.label_url.grid(row=1, column=0, padx=10, pady=5, sticky="w")
-        self.entry_url = ttk.Entry(grid_url)
-        self.entry_url.grid(row=1, column=1, padx=10, pady=5, sticky="ew")
-
-        # 5205 隱藏帳號密碼框 (預設隱藏)
-        self.label_5205_email = ttk.Label(grid_url, text="5205 登入帳號:")
-        self.entry_5205_email = ttk.Entry(grid_url)
-        self.label_5205_pass = ttk.Label(grid_url, text="5205 登入密碼:")
-        self.entry_5205_pass = ttk.Entry(grid_url, show="*")
-
-        btn_frame = ttk.Frame(manage_frame)
-        btn_frame.pack(pady=10)
-        ttk.Button(btn_frame, text="儲存 / 新增", command=self.add_site).pack(side="left", padx=10)
-        grid_url.columnconfigure(1, weight=1)
-
-        del_frame = ttk.LabelFrame(frame_url, text=" 🗑️ 刪除已儲存的網站 ")
-        del_frame.pack(fill="x", pady=15, ipady=10)
-        
-        del_inner = ttk.Frame(del_frame)
-        del_inner.pack(fill="x", padx=10, pady=10)
-        ttk.Label(del_inner, text="選擇要刪除:").pack(side="left", padx=(10, 5))
-        
-        self.manage_selected_site = tk.StringVar()
-        self.manage_site_combo = ttk.Combobox(del_inner, textvariable=self.manage_selected_site, state="readonly", width=18)
-        self.manage_site_combo.pack(side="left", padx=5)
-        ttk.Button(del_inner, text="刪除", command=self.delete_site, style='Red.TButton').pack(side="left", padx=5)
-
-        ttk.Label(frame_url, text="💡 設定好的網址可以在「自動任務」分頁底下的區塊挑選要開啟的網站！", foreground="#666", wraplength=320,justify="center").pack(pady=10)
-
-        # === 初始化排版魔法 ===
-        self.update_site_list() # 初始化網址清單
-        self.refresh_user_lists() # 這行會自動觸發檢查捲軸顯示
+        build_main_widgets(
+            self,
+            current_version=CURRENT_VERSION,
+            config_dir=CONFIG_DIR,
+            abs_shot_path=os.path.abspath(base_path),
+            last_selected_site=last_selected_site,
+            on_check_updates=lambda: check_for_updates(auto=False),
+        )
 
     # ================= 新增：網址管理與後續動作 =================
     def update_site_list(self):
         site_names = list(saved_sites.keys())
         
-        # 1. 更新首頁下拉選單 (加入不開啟選項)
         tab1_options = ["【不開啟任何網頁】"] + site_names
         self.site_combo['values'] = tab1_options
         
-        # 若上次儲存的選項在列表中，則選中它，否則預設不開啟
         if last_selected_site in tab1_options:
             self.selected_site.set(last_selected_site)
         elif self.selected_site.get() not in tab1_options:
             self.selected_site.set("【不開啟任何網頁】")
             
-        # 2. 更新管理頁面下拉選單 (純資料清單)
         self.manage_site_combo['values'] = site_names
         if site_names:
             if self.manage_selected_site.get() not in site_names:
@@ -3000,25 +2902,20 @@ class App(tk.Tk):
         else:
             self.manage_selected_site.set("")
 
-    # === 新增此函數以修正錯誤 ===
     def on_manage_name_change(self, *args):
         """當網址管理名稱輸入 '5205' 時，顯示專用輸入框"""
         name = self.name_var.get().strip()
         
         if name == "5205":
-            # 顯示一般網址欄位 (讓使用者可以選擇只填網址)
-            self.label_url.grid(row=1, column=0, padx=10, pady=5, sticky="w")
-            self.entry_url.grid(row=1, column=1, padx=10, pady=5, sticky="ew")
-            # 顯示 5205 專用帳密欄位
-            self.label_5205_email.grid(row=2, column=0, padx=10, pady=5, sticky="w")
-            self.entry_5205_email.grid(row=2, column=1, padx=10, pady=5, sticky="ew")
-            self.label_5205_pass.grid(row=3, column=0, padx=10, pady=5, sticky="w")
-            self.entry_5205_pass.grid(row=3, column=1, padx=10, pady=5, sticky="ew")
+            self.label_url.grid(row=1, column=0, padx=(0, 8), pady=5, sticky="w")
+            self.entry_url.grid(row=1, column=1, pady=5, sticky="ew")
+            self.label_5205_email.grid(row=2, column=0, padx=(0, 8), pady=5, sticky="w")
+            self.entry_5205_email.grid(row=2, column=1, pady=5, sticky="ew")
+            self.label_5205_pass.grid(row=3, column=0, padx=(0, 8), pady=5, sticky="w")
+            self.entry_5205_pass.grid(row=3, column=1, pady=5, sticky="ew")
         else:
-            # 顯示一般網址欄位
-            self.label_url.grid(row=1, column=0, padx=10, pady=5, sticky="w")
-            self.entry_url.grid(row=1, column=1, padx=10, pady=5, sticky="ew")
-            # 隱藏 5205 專用帳密欄位
+            self.label_url.grid(row=1, column=0, padx=(0, 8), pady=5, sticky="w")
+            self.entry_url.grid(row=1, column=1, pady=5, sticky="ew")
             self.label_5205_email.grid_remove()
             self.entry_5205_email.grid_remove()
             self.label_5205_pass.grid_remove()
@@ -3035,26 +2932,20 @@ class App(tk.Tk):
             has_url = bool(url)
             has_account = bool(email or password)
             
-            # --- 簡單防呆機制 ---
-            # 防呆 1：什麼都沒填
             if not has_url and not has_account:
                 messagebox.showwarning("提示", "請填寫「網址」或「帳號+密碼」其中一組！")
                 return
                 
-            # 防呆 2：網址跟帳密都填了 (互斥)
             if has_url and has_account:
                 messagebox.showwarning("防呆提示", "【網址】與【帳密】請擇一填寫！\n\n👉 純開網頁：只需填網址\n👉 自動上傳：只需填帳號+密碼 (網址請留空)")
                 return
                 
-            # 防呆 3：帳密只填了一半
             if not has_url and (not email or not password):
                 messagebox.showwarning("提示", "要使用自動上傳的話，5205 的帳號和密碼必須完整填寫喔！")
                 return
-            # --------------------
 
             if name in saved_sites and not messagebox.askyesno("重複確認", f"網站名稱「{name}」已存在，是否要覆蓋更新設定？"):
                 return
-            # 存入字典格式
             saved_sites[name] = {"type": "5205", "url": url, "email": email, "password": password}
         else:
             if not name or not url:
@@ -3076,7 +2967,6 @@ class App(tk.Tk):
         self.entry_5205_pass.delete(0, tk.END)
         
         log_msg(f"✅ 已加密儲存網站/服務: {name}")
-        
 
     def delete_site(self):
         target = self.manage_selected_site.get()
@@ -3104,36 +2994,35 @@ class App(tk.Tk):
             user_pass = site_data.get("password", "") if isinstance(site_data, dict) else ""
 
             if user_email and user_pass:
+                self.set_task_status("5205 自動上傳中", busy=True)
                 def run_upload_and_finish():
                     try:
+                        import upload_5205
                         os.environ["UPLOAD_5205_EMAIL"] = user_email
                         os.environ["UPLOAD_5205_PASS"] = user_pass
                         os.environ["UPLOAD_5205_BROWSER"] = browser
                         log_msg("🚀 正在啟動 5205 自動上傳...")
-                        # 呼叫上傳模組，並把紀錄合併存入 AutoVote (傳入 log_msg)
                         upload_5205.main(external_log_func=log_msg) 
                         log_msg("✅ 5205 上傳任務已完全結束。")
                     except Exception as e:
                         log_msg(f"❌ 執行上傳時發生錯誤: {e}")
                     finally:
-                        # 🌟 等待 5205 結束後，結算總耗時並產出合併後的報告
                         task_end_time = time.time() if task_start_time else None
-                        generate_session_report(task_start_time, task_end_time, total_items) 
+                        generate_session_report(task_start_time, task_end_time, total_items)
+                        self.set_task_status("待機就緒", busy=False)
                         self.after(500, self._open_folder_and_notify)
                 
                 threading.Thread(target=run_upload_and_finish, daemon=True).start()
-                return # 結束此函式，剩下的交給 Thread 處理
+                return
             else:
                 log_msg("⚠️ 5205 未設定帳密，取消自動上傳。")
 
         # --- 關鍵邏輯 B：如果「沒選 5205」或者「沒帳密」或者「沒截圖」 ---
-        
-        # 🌟 沒有 5205，現在直接結算總耗時並產出報告
+        self.set_task_status("待機就緒", busy=False)
         task_end_time = time.time() if task_start_time else None
         generate_session_report(task_start_time, task_end_time, total_items)
 
         if has_shots:
-            # 如果是選一般網頁 (例如零股寶)，直接開啟
             if target_name != "【不開啟任何網頁】" and target_name != "5205":
                 url_data = saved_sites.get(target_name, "")
                 url = url_data if isinstance(url_data, str) else url_data.get("url", "")
@@ -3143,10 +3032,8 @@ class App(tk.Tk):
                         elif browser == "Chrome": subprocess.Popen(f'start chrome "{url}"', shell=True)
                     except: pass
             
-            # 開啟截圖資料夾
             self.after(1000, self._open_folder_and_notify)
         else:
-            # 完全沒截圖的情況
             log_msg("本次任務無截圖紀錄。")
             self._pop_topmost_message("任務搞定！報告已經產生！\n\n(提示：本次無執行截圖)")
             
@@ -3154,83 +3041,56 @@ class App(tk.Tk):
         abs_path = os.path.abspath(base_path)
         log_msg("正在為您開啟截圖資料夾...")
         try:
-            # 這時候開資料夾，會自動疊在剛剛開好的網頁上方
             subprocess.Popen(f'explorer "{abs_path}"')
         except Exception as e:
             log_msg(f"開啟截圖資料夾失敗: {e}")
 
-        # 等資料夾視窗出現 (給系統1.2秒反應時間)，再進行排版
         self.after(1200, self._resize_folder_and_notify, abs_path)
 
     def _resize_folder_and_notify(self, abs_path):
-        import ctypes
         try:
             folder_name = os.path.basename(abs_path)
-            # 尋找 Windows 檔案總管視窗
             hwnd = ctypes.windll.user32.FindWindowW("CabinetWClass", folder_name)
             if not hwnd:
                 hwnd = ctypes.windll.user32.FindWindowW(None, folder_name)
 
             if hwnd:
-                # 取得螢幕解析度
                 sw = ctypes.windll.user32.GetSystemMetrics(0)
                 sh = ctypes.windll.user32.GetSystemMetrics(1)
-                
-                # 設定為 1/4 大小 (寬一半、高一半)
                 w, h = sw // 2, sh // 2
                 x, y = 50, 50 
-                
-                # 關鍵修正：-1 代表 HWND_TOPMOST (強制無敵置頂，連 Chrome 都蓋不掉)
-                # 0x0040 = SWP_SHOWWINDOW
                 ctypes.windll.user32.SetWindowPos(hwnd, -1, x, y, w, h, 0x0040)
                 ctypes.windll.user32.SetForegroundWindow(hwnd)
-                
-                # 給予 0.5 秒的強制置頂時間對抗 Chrome，然後解除強制置頂 (-2 代表 HWND_NOTOPMOST)
-                # 這樣資料夾能停留在網頁上方，且您後續點擊網頁時，網頁還是可以正常蓋過資料夾
                 self.after(500, lambda: ctypes.windll.user32.SetWindowPos(hwnd, -2, x, y, w, h, 0x0040))
-                
         except Exception as e:
             log_msg(f"資料夾視窗自動排版失敗: {e}")
 
-        # 資料夾排版完成後，再間隔 1 秒 (1000毫秒)，最後才跳出程式完成提示
         self.after(1000, self._pop_topmost_message, "任務搞定！報告已經產生！\n\n網頁與資料夾已為您開啟。")
 
     def _pop_topmost_message(self, msg):
-        # 將主程式拉到最上層
         self.attributes('-topmost', True)
         self.update()
-        # 關鍵：馬上解除最上層鎖定，讓彈跳視窗不會死鎖在螢幕前
         self.attributes('-topmost', False)
-        # === 🌟 加入這段：如果有 E-Gift，在訊息後面加上提醒 ===
         global session_egift_count
         if session_egift_count > 0:
             msg += f"\n\n🎁 提醒：本次任務共發現 {session_egift_count} 筆符合 E-Gift 資格的公司！\n👉 請記得前往「撤銷與 E-Gift」分頁手動更新清單喔！"
-        # ========================================================
         
-        # 統計失敗數量 (包含投票失敗與截圖失敗)
         fail_count = sum(len(res.get('fail_vote', [])) + len(res.get('fail_screenshot', [])) for res in session_results.values())
 
         if fail_count > 0:
-            # 如果有失敗，將原本預設的成功字眼換掉，並加上警告提示
             msg = msg.replace("任務搞定！", "任務執行結束！")
             warning_msg = f"{msg}\n\n⚠️ 注意：偵測到 {fail_count} 筆「投票」或「截圖」失敗！\n👉 請務必查看 LOG 報告檔確認詳細失敗原因，並視情況重新跑一次。"
             messagebox.showwarning("任務結束 (有部分失敗)", warning_msg)
         else:
-            # 完全成功的情況，維持原本的提示
             messagebox.showinfo("完成", msg)
 
-        # ==========================================
-        # 🌟 新增這行：當使用者按掉「OK」後，自動關閉主程式
-        # ==========================================
-        #self.on_closing()
-
-            
     def start_mode_1(self):
         self.save_config()
         target_accounts = [acc for acc in user_accounts if self.check_vars_auto.get(acc['id'], tk.BooleanVar()).get()]
         if not target_accounts: return messagebox.showwarning("提示", "請勾選至少一個帳號！")
         
-        self.log_text.configure(state='normal'); self.log_text.delete(1.0, tk.END); self.log_text.configure(state='disabled')
+        self._clear_log_console()
+        self.set_task_status("自動任務執行中", busy=True)
         threading.Thread(target=self.run_logic_mode_1, args=(target_accounts,), daemon=True).start()
 
     def start_mode_2(self):
@@ -3240,7 +3100,8 @@ class App(tk.Tk):
         stocks = self.stock_list_entry.get("1.0", tk.END).strip()
         if not stocks: return messagebox.showwarning("錯誤", "請輸入股票代號")
         
-        self.log_text.configure(state='normal'); self.log_text.delete(1.0, tk.END); self.log_text.configure(state='disabled')
+        self._clear_log_console()
+        self.set_task_status("單筆補圖中", busy=True)
         threading.Thread(target=self.run_logic_mode_2, args=(target_accounts, stocks), daemon=True).start()
 
     def start_mode_3(self):
@@ -3253,7 +3114,8 @@ class App(tk.Tk):
         if mode == "all" and stock_list: return messagebox.showerror("衝突", "選擇全部撤銷請清空下方代號欄位。")
         if mode == "specific" and not stock_list: return messagebox.showerror("錯誤", "請輸入指定股票代號")
             
-        self.log_text.configure(state='normal'); self.log_text.delete(1.0, tk.END); self.log_text.configure(state='disabled')
+        self._clear_log_console()
+        self.set_task_status("撤銷執行中", busy=True)
         threading.Thread(target=self.run_logic_mode_3, args=(target_accounts, mode, stock_list), daemon=True).start()
 
     def run_logic_mode_1(self, target_accounts):
@@ -3264,7 +3126,6 @@ class App(tk.Tk):
         if not os.path.exists(base_path): os.makedirs(base_path)
         
         read_voteinfolist(voteinfolist)
-        # 初始化 voteinfolist，改用 target_accounts
         for acc in target_accounts:
              uid = acc['id']
              if uid not in voteinfolist: voteinfolist[uid] = {}
@@ -3277,9 +3138,9 @@ class App(tk.Tk):
             if driver is None: driver = get_driver()
         except Exception as e:
             log_msg(f"瀏覽器初始啟動失敗: {e}")
+            self.set_task_status("待機就緒", busy=False)
             return
 
-        # 建立名稱對應表
         for acc in target_accounts: user_name_map[acc['id']] = acc['name']
 
         try:
@@ -3344,7 +3205,6 @@ class App(tk.Tk):
                     elif not pending_dict: 
                         log_msg("沒有需要截圖的項目。")
                         
-                    
                     logout()
                     
                 except Exception as e:
@@ -3357,13 +3217,15 @@ class App(tk.Tk):
             driver = None
 
         end_time = time.time()
-        #generate_session_report(start_time, end_time, total_items)
         log_msg("=== 投票+截圖任務完成 ===")
         if maintenance_flag: 
-            self.attributes('-topmost', True)
-            self.update()
-            self.attributes('-topmost', False)
-            messagebox.showwarning("暫停", "因為系統維護，目前已終止任務！")
+            def _warn_maint():
+                self.set_task_status("待機就緒", busy=False)
+                self.attributes('-topmost', True)
+                self.update()
+                self.attributes('-topmost', False)
+                messagebox.showwarning("暫停", "因為系統維護，目前已終止任務！")
+            self.after(0, _warn_maint)
         else: 
             self.after(0, lambda: self._finish_task(start_time, total_items))
 
@@ -3376,13 +3238,16 @@ class App(tk.Tk):
         stock_list = re.findall(r'\d+', stocks_str)
         if not stock_list:
             log_msg("沒有有效的股票代號")
+            self.set_task_status("待機就緒", busy=False)
             return
             
         maintenance_flag = False
         try:
             if driver is None: driver = get_driver()
         except: 
-            log_msg("瀏覽器啟動失敗"); return
+            log_msg("瀏覽器啟動失敗")
+            self.set_task_status("待機就緒", busy=False)
+            return
 
         for acc in target_accounts: user_name_map[acc['id']] = acc['name']
 
@@ -3417,7 +3282,6 @@ class App(tk.Tk):
                         total_items += 1
                         auto_screenshot(target_id, stock_id)
 
-                    
                     logout()
                 except Exception as e:
                     log_msg(f"{target_id} 執行失敗: {e}")
@@ -3428,7 +3292,6 @@ class App(tk.Tk):
             driver = None
 
         end_time = time.time()
-        #generate_session_report(start_time, end_time, total_items)
         log_msg("=== 補圖任務結束 ===")
         self.after(0, lambda: self._finish_task(start_time, total_items))
 
@@ -3443,7 +3306,9 @@ class App(tk.Tk):
         try:
             if driver is None: driver = get_driver()
         except: 
-            log_msg("瀏覽器啟動失敗"); return
+            log_msg("瀏覽器啟動失敗")
+            self.set_task_status("待機就緒", busy=False)
+            return
 
         for acc in target_accounts: user_name_map[acc['id']] = acc['name']
 
@@ -3459,7 +3324,6 @@ class App(tk.Tk):
                     try: driver = get_driver()
                     except: continue
 
-                # 確保該帳號的統計名單有被建立
                 if target_id not in session_results:
                     session_results[target_id] = {'success': [], 'fail_vote': [], 'fail_screenshot': [], 'success_screenshot': []}
 
@@ -3488,17 +3352,15 @@ class App(tk.Tk):
 
         total_items = sum(len(res.get('success', [])) for res in session_results.values()) 
         log_msg("=== 撤銷任務結束 ===")
-        
-        # 統一交給 _finish_task 去結算時間、產出報告並跳出完成視窗
         self.after(0, lambda: self._finish_task(start_time, total_items))
         
     def start_egift_scan(self):
         self.save_config()
-        # 共用撤銷頁面的勾選清單
         target_accounts = [acc for acc in user_accounts if self.check_vars_revoke.get(acc['id'], tk.BooleanVar()).get()]
         if not target_accounts: return messagebox.showwarning("提示", "請勾選至少一個帳號！")
         
-        self.log_text.configure(state='normal'); self.log_text.delete(1.0, tk.END); self.log_text.configure(state='disabled')
+        self._clear_log_console()
+        self.set_task_status("E-Gift 掃描中", busy=True)
         threading.Thread(target=self.run_logic_egift_scan, args=(target_accounts,), daemon=True).start()
 
     def run_logic_egift_scan(self, target_accounts):
@@ -3511,7 +3373,9 @@ class App(tk.Tk):
         try:
             if driver is None: driver = get_driver()
         except: 
-            log_msg("瀏覽器啟動失敗"); return
+            log_msg("瀏覽器啟動失敗")
+            self.set_task_status("待機就緒", busy=False)
+            return
 
         for acc in target_accounts: user_name_map[acc['id']] = acc['name']
 
@@ -3540,9 +3404,7 @@ class App(tk.Tk):
                         driver = None
                         continue
 
-                    # === 呼叫我們寫好的掃描函數 ===
                     scan_egifts_and_save(target_id)
-                    
                     logout()
                 except Exception as e:
                     log_msg(f"{target_id} 執行失敗: {e}")
@@ -3553,8 +3415,10 @@ class App(tk.Tk):
             driver = None
 
         log_msg("=== E-Gift 獨立掃描任務結束 ===")
-        # 掃描完畢跳出簡單提示即可
-        self.after(0, lambda: messagebox.showinfo("掃描完成", "E-Gift 清單掃描完畢！\n請至程式資料夾查看【E-Gift領取清單.txt】"))
+        def _done_egift():
+            self.set_task_status("待機就緒", busy=False)
+            messagebox.showinfo("掃描完成", "E-Gift 清單掃描完畢！\n請至程式資料夾查看【E-Gift領取清單.txt】")
+        self.after(0, _done_egift)
 
 if __name__ == "__main__":
     app = App()
