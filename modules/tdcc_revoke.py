@@ -1,9 +1,112 @@
 import time
+import ctypes
 from modules import state
 from modules.tdcc_browser import pass_active_form
 
 
-def process_single_revoke():
+def _auto_select_cert_dialog(user_id):
+    """使用 Windows UI Automation 偵測『請挑選您的憑證』原生對話框，
+    自動比對『憑證持有人』欄位中的 user_id，選中該筆憑證並點擊『確定』。
+    回傳值：
+      'selected'  -> 已自動選取並按下確定
+      'not_found' -> 偵測到對話框，但清單中無符合 user_id 的憑證
+      None        -> 目前畫面上沒有憑證選擇對話框
+    """
+    if not user_id:
+        return None
+    target_id = str(user_id).strip().upper()
+    if not target_id:
+        return None
+
+    try:
+        import comtypes
+        import comtypes.client
+
+        comtypes.CoInitialize()
+        comtypes.client.gen_dir = None  # 純記憶體載入，PyInstaller --onefile 安全
+        uia_mod = comtypes.client.GetModule("UIAutomationCore.dll")
+        uia = comtypes.client.CreateObject(
+            "{ff48dba4-60ef-4201-aa87-54103eef594e}",
+            interface=uia_mod.IUIAutomation,
+        )
+        root = uia.GetRootElement()
+        win_cond = uia.CreatePropertyCondition(30003, 50032)  # ControlType == Window
+        wins = root.FindAll(2, win_cond)  # TreeScope_Children = 2
+
+        cert_win = None
+        for i in range(wins.Length):
+            w = wins.GetElement(i)
+            name = (w.CurrentName or "").strip()
+            if "憑證" in name and ("挑選" in name or "選擇" in name):
+                cert_win = w
+                break
+
+        if cert_win is None:
+            return None
+
+        # 尋找 SysListView32 內的 ListItem (50007) 或 DataItem (50029)
+        items = cert_win.FindAll(4, uia.CreatePropertyCondition(30003, 50007))
+        if items.Length == 0:
+            items = cert_win.FindAll(4, uia.CreatePropertyCondition(30003, 50029))
+
+        matched_item = None
+        true_cond = uia.CreateTrueCondition()
+        for i in range(items.Length):
+            it = items.GetElement(i)
+            it_name = (it.CurrentName or "").upper()
+            matched = target_id in it_name
+            if not matched:
+                subs = it.FindAll(4, true_cond)
+                for j in range(subs.Length):
+                    if target_id in (subs.GetElement(j).CurrentName or "").upper():
+                        matched = True
+                        break
+            if matched:
+                matched_item = it
+                break
+
+        if matched_item is None:
+            return "not_found"
+
+        # 1. 選取該筆憑證
+        selected = False
+        try:
+            sel_pat = matched_item.GetCurrentPattern(10010)  # SelectionItemPattern
+            if sel_pat:
+                sel_pat.QueryInterface(uia_mod.IUIAutomationSelectionItemPattern).Select()
+                selected = True
+        except Exception:
+            pass
+
+        if not selected:
+            try:
+                matched_item.SetFocus()
+            except Exception:
+                pass
+
+        time.sleep(0.15)
+
+        # 2. 點擊「確定」按鈕 (ControlType == Button 50000)
+        btns = cert_win.FindAll(4, uia.CreatePropertyCondition(30003, 50000))
+        for i in range(btns.Length):
+            b = btns.GetElement(i)
+            b_name = (b.CurrentName or "").strip()
+            if b_name in ("確定", "確認", "OK"):
+                try:
+                    inv = b.GetCurrentPattern(10000)  # InvokePattern
+                    inv.QueryInterface(uia_mod.IUIAutomationInvokePattern).Invoke()
+                    return "selected"
+                except Exception:
+                    hwnd = b.CurrentNativeWindowHandle
+                    if hwnd:
+                        ctypes.windll.user32.SendMessageW(hwnd, 0x00F5, 0, 0)  # BM_CLICK
+                        return "selected"
+        return "not_found"
+    except Exception:
+        return None
+
+
+def process_single_revoke(user_id=None):
     state.ensure_selenium()
     base_wait = 0.1 * state.vote_speed
     try:
@@ -64,8 +167,7 @@ def process_single_revoke():
                 state.log_msg("已無更多確認按鈕，直接進入下一步...")
                 break
 
-        state.log_msg("等待手動介入選擇憑證... (請在跳出的視窗中操作)")
-        state.log_msg("程式正在背景偵測彈出的視窗，並會自動幫您點擊最後的確認按鈕...")
+        state.log_msg("偵測憑證選擇視窗中（將自動比對帳號憑證，若無符合項目再請手動操作）...")
 
         timeout_wait = 100
         start_wait = time.time()
@@ -73,8 +175,21 @@ def process_single_revoke():
         initial_windows = state.driver.window_handles
         logged_windows = set(initial_windows)
         logged_modals = set()
+        last_cert_select_time = 0.0
+        warned_cert_not_found = False
 
         while time.time() - start_wait < timeout_wait:
+            # 0. 自動偵測並選取『請挑選您的憑證』原生 Windows 對話框
+            if user_id and (time.time() - last_cert_select_time > 2.0):
+                cert_res = _auto_select_cert_dialog(user_id)
+                if cert_res == "selected":
+                    last_cert_select_time = time.time()
+                    warned_cert_not_found = False
+                    state.log_msg("✅ 已自動選擇對應帳號之憑證並點擊『確定』！")
+                    time.sleep(0.3)
+                elif cert_res == "not_found" and not warned_cert_not_found:
+                    warned_cert_not_found = True
+                    state.log_msg("⚠️ 憑證視窗未找到符合目前帳號的憑證，請手動選擇並按確定...")
             try:
                 current_windows = state.driver.window_handles
                 for w in current_windows:
@@ -247,7 +362,7 @@ def auto_revoke(user_id, mode, stock_list):
                             except Exception:
                                 state.driver.execute_script("arguments[0].click();", revoke_links[0])
 
-                            is_success = process_single_revoke()
+                            is_success = process_single_revoke(user_id=user_id)
                             if is_success:
                                 state.session_results[user_id]['success'].append(str(stock_id))
                             else:
@@ -313,7 +428,7 @@ def auto_revoke(user_id, mode, stock_list):
                                         state.driver.execute_script("arguments[0].click();", revoke_links[0])
 
                                     found_revoke = True
-                                    is_success = process_single_revoke()
+                                    is_success = process_single_revoke(user_id=user_id)
                                     if is_success:
                                         state.session_results[user_id]['success'].append(str(t_id))
                                     else:
@@ -329,8 +444,39 @@ def auto_revoke(user_id, mode, stock_list):
                     state.log_msg(f"掃描列表錯誤: {e}")
 
                 if not found_revoke:
-                    state.log_msg("------ 本帳號已無可撤銷項目 ------")
-                    break
+                    # 檢查是否有下一頁（活動中可撤銷的股東會常位於後段分頁）
+                    moved_next = False
+                    try:
+                        next_url = state.driver.execute_script("""
+                            var tag = document.querySelector('table#tbDisplayTag');
+                            if (!tag) return '';
+                            var m = (tag.textContent || '').match(/頁次\\s*[:：]?\\s*(\\d+)\\s*\\/\\s*(\\d+)/);
+                            if (!m) return '';
+                            var cur = parseInt(m[1], 10), tot = parseInt(m[2], 10);
+                            if (cur >= tot) return '';
+                            var nextPageStr = String(cur + 1);
+                            var links = tag.querySelectorAll('a[href]');
+                            for (var i = 0; i < links.length; i++) {
+                                var t = (links[i].textContent || '').trim();
+                                var h = (links[i].getAttribute('href') || '').trim();
+                                if (!h || h.indexOf('javascript:') === 0) continue;
+                                if (t === nextPageStr || t.indexOf('下一頁') !== -1 || t.indexOf('下頁') !== -1) {
+                                    return new URL(h, window.location.href).toString();
+                                }
+                            }
+                            return '';
+                        """)
+                        if next_url:
+                            state.log_msg("本頁無可撤銷項目，前往下一頁繼續掃描...")
+                            state.driver.get(next_url)
+                            time.sleep(max(0.4, base_wait * 2))
+                            moved_next = True
+                    except Exception:
+                        pass
+
+                    if not moved_next:
+                        state.log_msg("------ 本帳號已無可撤銷項目 ------")
+                        break
 
         return 0
     except Exception as e:

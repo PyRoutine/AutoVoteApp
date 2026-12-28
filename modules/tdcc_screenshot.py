@@ -681,10 +681,17 @@ var done = arguments[arguments.length - 1];
                 var u = new URL(rawHref, window.location.href);
                 var matchedParam = null;
                 u.searchParams.forEach(function(val, key) {
-                    if (!matchedParam && val === '2' && (/^d-.*-p$/i.test(key) || /page/i.test(key))) {
+                    if (!matchedParam && val === '2' && (/^stockInfo$/i.test(key) || /^d-.*-p$/i.test(key) || /page/i.test(key))) {
                         matchedParam = key;
                     }
                 });
+                if (!matchedParam && txt === '2') {
+                    u.searchParams.forEach(function(val, key) {
+                        if (!matchedParam && val === '2' && key !== 'top') {
+                            matchedParam = key;
+                        }
+                    });
+                }
                 if (matchedParam) {
                     strategy = 'get';
                     urlTemplate = { base: u.toString(), param: matchedParam };
