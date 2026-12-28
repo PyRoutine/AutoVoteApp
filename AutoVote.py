@@ -45,6 +45,7 @@ from modules.tdcc_screenshot import (
     scan_egifts_and_save, flush_screenshot_saves,
 )
 from modules.tdcc_revoke import process_single_revoke, auto_revoke
+from modules.worker_pool import run_accounts_parallel
 from modules.storage import (
     load_config_from_disk, save_config_to_disk,
     write_voteinfolist, read_voteinfolist,
@@ -210,6 +211,7 @@ class App(tk.Tk):
         load_config_from_disk()
         self.vote_speed_var = tk.StringVar(value=str(state.vote_speed))
         self.shot_speed_var = tk.StringVar(value=str(state.shot_speed))
+        self.parallel_workers_var = tk.IntVar(value=state.clamp_parallel_workers(state.parallel_workers))
         self.screenshot_mode_var = tk.IntVar(value=state.screenshot_mode)
         self.name_source_mode_var = tk.IntVar(value=state.name_source_mode)
         self.join_draw_var = tk.BooleanVar(value=state.join_draw)
@@ -252,6 +254,8 @@ class App(tk.Tk):
             state.name_source_mode = self.name_source_mode_var.get()
             state.join_draw = self.join_draw_var.get()
             state.browser_choice = self.browser_choice_var.get()
+            if hasattr(self, 'parallel_workers_var'):
+                state.parallel_workers = state.clamp_parallel_workers(self.parallel_workers_var.get())
             if hasattr(self, 'beta_channel_var'):
                 state.update_channel = (
                     state.CHANNEL_BETA if self.beta_channel_var.get() else state.CHANNEL_STABLE
@@ -822,7 +826,8 @@ class App(tk.Tk):
         state.session_results = {}
         state.user_name_map = {}
         start_time = time.time()
-        total_items = 0
+        total_items_lock = threading.Lock()
+        total_items = [0]
         log_msg("=== 自動任務開始 ===")
         if not os.path.exists(state.base_path):
             os.makedirs(state.base_path)
@@ -830,112 +835,79 @@ class App(tk.Tk):
         read_voteinfolist(state.voteinfolist)
         for acc in target_accounts:
             uid = acc['id']
+            state.user_name_map[uid] = acc['name']
             if uid not in state.voteinfolist:
                 state.voteinfolist[uid] = {}
             elif isinstance(state.voteinfolist[uid], list):
                 state.voteinfolist[uid] = {sid: 0 for sid in state.voteinfolist[uid]}
 
-        maintenance_flag = False
+        def _handle_account_mode_1(acc):
+            user_id = acc['id']
+            current_login_type = acc['login_type']
+            log_msg(f"--- 正在處理: {user_id} ---")
+            autoLogin(user_id, current_login_type)
+
+            with state.results_lock:
+                pending_keys = list(state.voteinfolist.get(user_id, {}).keys())
+            if pending_keys:
+                log_msg(f"發現上次遺留的截圖任務，共 {len(pending_keys)} 張，優先處理重試...")
+
+                def _on_pending_done(stock_id, ret_code):
+                    with total_items_lock:
+                        total_items[0] += 1
+                    with state.results_lock:
+                        if ret_code == 0:
+                            state.voteinfolist[user_id].pop(stock_id, None)
+                        else:
+                            state.voteinfolist[user_id][stock_id] = state.voteinfolist[user_id].get(stock_id, 0) + 1
+                            if state.voteinfolist[user_id][stock_id] > 1:
+                                log_msg(f"[{stock_id}] 截圖已重試失敗，放棄後續重試，避免鬼打牆。")
+                                state.voteinfolist[user_id].pop(stock_id, None)
+                    write_voteinfolist(state.voteinfolist, user_id=user_id)
+
+                batch_auto_screenshot(user_id, pending_keys, on_item_done=_on_pending_done)
+
+            if autovote(user_id) != 0:
+                log_msg(f"{user_id} 投票過程有點小問題")
+
+            with state.results_lock:
+                current_dict = dict(state.voteinfolist.get(user_id, {}))
+            new_items = [k for k, v in current_dict.items() if v == 0]
+
+            if new_items:
+                log_msg(f"開始進行新投票的截圖，共 {len(new_items)} 張...")
+
+                def _on_new_done(stock_id, ret_code):
+                    with total_items_lock:
+                        total_items[0] += 1
+                    with state.results_lock:
+                        if ret_code == 0:
+                            state.voteinfolist[user_id].pop(stock_id, None)
+                        else:
+                            state.voteinfolist[user_id][stock_id] = state.voteinfolist[user_id].get(stock_id, 0) + 1
+                    write_voteinfolist(state.voteinfolist, user_id=user_id)
+
+                batch_auto_screenshot(user_id, new_items, on_item_done=_on_new_done)
+            elif not pending_keys:
+                log_msg("沒有需要截圖的項目。")
+
+            logout()
+
+        def _on_timeout_mode_1(acc):
+            state.append_session_result(acc['id'], 'fail_vote', "登入失敗(逾時/卡死)")
 
         try:
-            if state.driver is None:
-                state.driver = get_driver()
-        except Exception as e:
-            log_msg(f"瀏覽器初始啟動失敗: {e}")
-            self.set_task_status("待機就緒", busy=False)
-            return
-
-        for acc in target_accounts:
-            state.user_name_map[acc['id']] = acc['name']
-
-        try:
-            for acc in target_accounts:
-                user_id = acc['id']
-                current_login_type = acc['login_type']
-
-                if maintenance_flag:
-                    break
-                if not user_id:
-                    continue
-
-                try:
-                    state.driver.current_url
-                except Exception:
-                    log_msg("瀏覽器意外關閉，正在重新啟動...")
-                    try:
-                        state.driver = get_driver()
-                    except Exception:
-                        log_msg("重啟失敗，跳過此帳號")
-                        continue
-
-                try:
-                    log_msg(f"--- 正在處理: {user_id} ---")
-                    try:
-                        autoLogin(user_id, current_login_type)
-                    except SystemMaintenanceError:
-                        log_msg("!!! 系統維護中，暫停任務 !!!")
-                        maintenance_flag = True
-                        break
-                    except LoginTimeoutError:
-                        log_msg("登入逾時或憑證卡死，將重啟瀏覽器...")
-                        if user_id not in state.session_results:
-                            state.session_results[user_id] = {'success': [], 'fail_vote': [], 'fail_screenshot': [], 'success_screenshot': []}
-                        state.session_results[user_id]['fail_vote'].append("登入失敗(逾時/卡死)")
-                        force_quit_driver(state.driver)
-                        state.driver = None
-                        continue
-
-                    pending_dict = state.voteinfolist.get(user_id, {})
-                    if pending_dict:
-                        log_msg(f"發現上次遺留的截圖任務，共 {len(pending_dict)} 張，優先處理重試...")
-
-                        def _on_pending_done(stock_id, ret_code):
-                            nonlocal total_items
-                            total_items += 1
-                            if ret_code == 0:
-                                state.voteinfolist[user_id].pop(stock_id, None)
-                            else:
-                                state.voteinfolist[user_id][stock_id] = state.voteinfolist[user_id].get(stock_id, 0) + 1
-                                if state.voteinfolist[user_id][stock_id] > 1:
-                                    log_msg(f"[{stock_id}] 截圖已重試失敗，放棄後續重試，避免鬼打牆。")
-                                    state.voteinfolist[user_id].pop(stock_id, None)
-                            write_voteinfolist(state.voteinfolist, user_id=user_id)
-
-                        batch_auto_screenshot(user_id, list(pending_dict.keys()), on_item_done=_on_pending_done)
-
-                    if autovote(user_id) != 0:
-                        log_msg(f"{user_id} 投票過程有點小問題")
-
-                    current_dict = state.voteinfolist.get(user_id, {})
-                    new_items = {k: v for k, v in current_dict.items() if v == 0}
-
-                    if new_items:
-                        log_msg(f"開始進行新投票的截圖，共 {len(new_items)} 張...")
-
-                        def _on_new_done(stock_id, ret_code):
-                            nonlocal total_items
-                            total_items += 1
-                            if ret_code == 0:
-                                state.voteinfolist[user_id].pop(stock_id, None)
-                            else:
-                                state.voteinfolist[user_id][stock_id] = state.voteinfolist[user_id].get(stock_id, 0) + 1
-                            write_voteinfolist(state.voteinfolist, user_id=user_id)
-
-                        batch_auto_screenshot(user_id, list(new_items.keys()), on_item_done=_on_new_done)
-                    elif not pending_dict:
-                        log_msg("沒有需要截圖的項目。")
-
-                    logout()
-
-                except Exception as e:
-                    log_msg(f"帳號 {user_id} 執行遇到狀況: {e}")
-                    force_quit_driver(state.driver)
-                    state.driver = None
-
+            summary = run_accounts_parallel(
+                target_accounts,
+                _handle_account_mode_1,
+                max_workers=state.parallel_workers,
+                get_driver_fn=get_driver,
+                quit_driver_fn=force_quit_driver,
+                on_login_timeout=_on_timeout_mode_1,
+            )
+            maintenance_flag = summary["maintenance"]
         finally:
             flush_screenshot_saves()
-            force_quit_driver(state.driver)
-            state.driver = None
 
         log_msg("=== 投票+截圖任務完成 ===")
         if maintenance_flag:
@@ -947,13 +919,14 @@ class App(tk.Tk):
                 messagebox.showwarning("暫停", "因為系統維護，目前已終止任務！")
             self.after(0, _warn_maint)
         else:
-            self.after(0, lambda: self._finish_task(start_time, total_items))
+            self.after(0, lambda: self._finish_task(start_time, total_items[0]))
 
     def run_logic_mode_2(self, target_accounts, stocks_str):
         state.session_results = {}
         state.user_name_map = {}
         start_time = time.time()
-        total_items = 0
+        total_items_lock = threading.Lock()
+        total_items = [0]
 
         log_msg(f"=== 開始補圖，共 {len(target_accounts)} 個帳號 ===")
         stock_list = re.findall(r'\d+', stocks_str)
@@ -962,130 +935,67 @@ class App(tk.Tk):
             self.set_task_status("待機就緒", busy=False)
             return
 
-        maintenance_flag = False
-        try:
-            if state.driver is None:
-                state.driver = get_driver()
-        except Exception:
-            log_msg("瀏覽器啟動失敗")
-            self.set_task_status("待機就緒", busy=False)
-            return
-
         for acc in target_accounts:
             state.user_name_map[acc['id']] = acc['name']
 
+        def _handle_account_mode_2(acc):
+            target_id = acc['id']
+            current_login_type = acc['login_type']
+            log_msg(f"--- 補圖帳號: {target_id} (使用: {current_login_type}) ---")
+            autoLogin(target_id, current_login_type)
+
+            def _on_mode2_done(stock_id, ret_code):
+                with total_items_lock:
+                    total_items[0] += 1
+
+            batch_auto_screenshot(target_id, stock_list, on_item_done=_on_mode2_done)
+            logout()
+
+        def _on_timeout_mode_2(acc):
+            state.append_session_result(acc['id'], 'fail_vote', "登入失敗")
+
         try:
-            for acc in target_accounts:
-                target_id = acc['id']
-                current_login_type = acc['login_type']
-
-                if maintenance_flag:
-                    break
-                try:
-                    state.driver.current_url
-                except Exception:
-                    log_msg("瀏覽器意外關閉，重啟中...")
-                    try:
-                        state.driver = get_driver()
-                    except Exception:
-                        continue
-
-                try:
-                    log_msg(f"--- 補圖帳號: {target_id} (使用: {current_login_type}) ---")
-                    try:
-                        autoLogin(target_id, current_login_type)
-                    except SystemMaintenanceError:
-                        log_msg("系統維護中，停止任務")
-                        maintenance_flag = True
-                        break
-                    except LoginTimeoutError:
-                        log_msg("登入逾時，將重啟瀏覽器...")
-                        state.session_results.setdefault(target_id, {'success': [], 'fail_vote': [], 'fail_screenshot': [], 'success_screenshot': []})
-                        state.session_results[target_id]['fail_vote'].append("登入失敗")
-                        force_quit_driver(state.driver)
-                        state.driver = None
-                        continue
-
-                    def _on_mode2_done(stock_id, ret_code):
-                        nonlocal total_items
-                        total_items += 1
-
-                    batch_auto_screenshot(target_id, stock_list, on_item_done=_on_mode2_done)
-
-                    logout()
-                except Exception as e:
-                    log_msg(f"{target_id} 執行失敗: {e}")
-                    force_quit_driver(state.driver)
-                    state.driver = None
+            run_accounts_parallel(
+                target_accounts,
+                _handle_account_mode_2,
+                max_workers=state.parallel_workers,
+                get_driver_fn=get_driver,
+                quit_driver_fn=force_quit_driver,
+                on_login_timeout=_on_timeout_mode_2,
+            )
         finally:
             flush_screenshot_saves()
-            force_quit_driver(state.driver)
-            state.driver = None
 
         log_msg("=== 補圖任務結束 ===")
-        self.after(0, lambda: self._finish_task(start_time, total_items))
+        self.after(0, lambda: self._finish_task(start_time, total_items[0]))
 
     def run_logic_mode_3(self, target_accounts, mode, stock_list):
         state.session_results = {}
         state.user_name_map = {}
         start_time = time.time()
 
-        log_msg(f"=== 開始撤銷任務 ({'全部' if mode=='all' else '指定'})，共 {len(target_accounts)} 個帳號 ===")
-
-        maintenance_flag = False
-        try:
-            if state.driver is None:
-                state.driver = get_driver()
-        except Exception:
-            log_msg("瀏覽器啟動失敗")
-            self.set_task_status("待機就緒", busy=False)
-            return
+        log_msg(f"=== 開始撤銷任務 ({'全部' if mode=='all' else '指定'})，共 {len(target_accounts)} 個帳號（強制單執行緒安全模式） ===")
 
         for acc in target_accounts:
             state.user_name_map[acc['id']] = acc['name']
 
-        try:
-            for acc in target_accounts:
-                target_id = acc['id']
-                current_login_type = acc['login_type']
+        def _handle_account_mode_3(acc):
+            target_id = acc['id']
+            current_login_type = acc['login_type']
+            state.ensure_session_result_bucket(target_id)
+            log_msg(f"--- 撤銷帳號: {target_id} (使用: {current_login_type}) ---")
+            autoLogin(target_id, current_login_type)
+            auto_revoke(target_id, mode, stock_list)
+            logout()
 
-                if maintenance_flag:
-                    break
-                try:
-                    state.driver.current_url
-                except Exception:
-                    log_msg("瀏覽器意外關閉，重啟中...")
-                    try:
-                        state.driver = get_driver()
-                    except Exception:
-                        continue
-
-                if target_id not in state.session_results:
-                    state.session_results[target_id] = {'success': [], 'fail_vote': [], 'fail_screenshot': [], 'success_screenshot': []}
-
-                try:
-                    log_msg(f"--- 撤銷帳號: {target_id} (使用: {current_login_type}) ---")
-                    try:
-                        autoLogin(target_id, current_login_type)
-                    except SystemMaintenanceError:
-                        log_msg("系統維護中，停止任務")
-                        maintenance_flag = True
-                        break
-                    except LoginTimeoutError:
-                        log_msg("登入逾時，將重啟瀏覽器...")
-                        force_quit_driver(state.driver)
-                        state.driver = None
-                        continue
-
-                    auto_revoke(target_id, mode, stock_list)
-                    logout()
-                except Exception as e:
-                    log_msg(f"{target_id} 執行失敗: {e}")
-                    force_quit_driver(state.driver)
-                    state.driver = None
-        finally:
-            force_quit_driver(state.driver)
-            state.driver = None
+        # 撤銷模式每筆需憑證選取視窗，定案強制單執行緒 (max_workers=1)
+        run_accounts_parallel(
+            target_accounts,
+            _handle_account_mode_3,
+            max_workers=1,
+            get_driver_fn=get_driver,
+            quit_driver_fn=force_quit_driver,
+        )
 
         total_items = sum(len(res.get('success', [])) for res in state.session_results.values())
         log_msg("=== 撤銷任務結束 ===")
@@ -1107,58 +1017,25 @@ class App(tk.Tk):
         state.user_name_map = {}
 
         log_msg(f"=== 開始 E-Gift 獨立掃描，共 {len(target_accounts)} 個帳號 ===")
-        maintenance_flag = False
-
-        try:
-            if state.driver is None:
-                state.driver = get_driver()
-        except Exception:
-            log_msg("瀏覽器啟動失敗")
-            self.set_task_status("待機就緒", busy=False)
-            return
 
         for acc in target_accounts:
             state.user_name_map[acc['id']] = acc['name']
 
-        try:
-            for acc in target_accounts:
-                target_id = acc['id']
-                current_login_type = acc['login_type']
+        def _handle_account_egift(acc):
+            target_id = acc['id']
+            current_login_type = acc['login_type']
+            log_msg(f"--- 準備掃描: {target_id} (使用: {current_login_type}) ---")
+            autoLogin(target_id, current_login_type)
+            scan_egifts_and_save(target_id)
+            logout()
 
-                if maintenance_flag:
-                    break
-                try:
-                    state.driver.current_url
-                except Exception:
-                    log_msg("瀏覽器意外關閉，重啟中...")
-                    try:
-                        state.driver = get_driver()
-                    except Exception:
-                        continue
-
-                try:
-                    log_msg(f"--- 準備掃描: {target_id} (使用: {current_login_type}) ---")
-                    try:
-                        autoLogin(target_id, current_login_type)
-                    except SystemMaintenanceError:
-                        log_msg("系統維護中，停止任務")
-                        maintenance_flag = True
-                        break
-                    except LoginTimeoutError:
-                        log_msg("登入逾時，將重啟瀏覽器...")
-                        force_quit_driver(state.driver)
-                        state.driver = None
-                        continue
-
-                    scan_egifts_and_save(target_id)
-                    logout()
-                except Exception as e:
-                    log_msg(f"{target_id} 執行失敗: {e}")
-                    force_quit_driver(state.driver)
-                    state.driver = None
-        finally:
-            force_quit_driver(state.driver)
-            state.driver = None
+        run_accounts_parallel(
+            target_accounts,
+            _handle_account_egift,
+            max_workers=state.parallel_workers,
+            get_driver_fn=get_driver,
+            quit_driver_fn=force_quit_driver,
+        )
 
         log_msg("=== E-Gift 獨立掃描任務結束 ===")
 

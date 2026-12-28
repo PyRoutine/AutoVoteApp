@@ -1,6 +1,7 @@
 import sys
 import os
 import re
+import types
 import datetime
 import threading
 from modules.security import get_app_data_path
@@ -84,10 +85,84 @@ session_egift_count = 0  # 用來紀錄這次任務遇到幾個 E-Gift
 vote_speed = 2.0
 shot_speed = 0.5
 enable_cdp_block = True
+parallel_workers = 1  # 多帳號並行 Worker 數（1=序列預設, 2=建議並行, 3=高速上限）
+active_parallel_workers = 1  # 當前執行中任務的實際並行數（自動降速時會動態降回 1）
 main_window_geom = ""
 disc_window_geom = ""
 pane_sash_pos = 0
 ui_geom_ver = 0
+
+# --- 多帳號並行執行緒安全鎖與執行緒隔離 ---
+cert_lock = threading.Lock()     # 憑證登入與簽章互斥鎖（避免本機憑證元件與選憑證視窗衝突）
+results_lock = threading.Lock()  # 共享結果字典與統計計數鎖
+log_lock = threading.Lock()      # 日誌寫入鎖
+io_lock = threading.Lock()       # 佇列與 E-Gift 清單寫檔鎖
+_thread_local = threading.local()
+_global_driver = None
+
+
+def clamp_parallel_workers(value):
+    try:
+        n = int(value)
+    except Exception:
+        n = 1
+    return max(1, min(3, n))
+
+
+def set_worker_tag(tag=""):
+    _thread_local.worker_tag = str(tag or "").strip()
+
+
+def get_worker_tag():
+    return getattr(_thread_local, "worker_tag", "")
+
+
+def get_current_driver():
+    if hasattr(_thread_local, "driver"):
+        return _thread_local.driver
+    if threading.current_thread() is threading.main_thread() or not get_worker_tag():
+        return _global_driver
+    return None
+
+
+def set_current_driver(drv):
+    global _global_driver
+    _thread_local.driver = drv
+    if threading.current_thread() is threading.main_thread() or not get_worker_tag():
+        _global_driver = drv
+
+
+def ensure_session_result_bucket(user_id):
+    with results_lock:
+        if user_id not in session_results:
+            session_results[user_id] = {
+                'success': [],
+                'fail_vote': [],
+                'fail_screenshot': [],
+                'success_screenshot': [],
+            }
+        elif 'success_screenshot' not in session_results[user_id]:
+            session_results[user_id]['success_screenshot'] = []
+        return session_results[user_id]
+
+
+def append_session_result(user_id, bucket_key, item):
+    with results_lock:
+        if user_id not in session_results:
+            session_results[user_id] = {
+                'success': [],
+                'fail_vote': [],
+                'fail_screenshot': [],
+                'success_screenshot': [],
+            }
+        session_results[user_id].setdefault(bucket_key, []).append(item)
+
+
+def increment_egift_count(delta=1):
+    global session_egift_count
+    with results_lock:
+        session_egift_count += delta
+        return session_egift_count
 
 screenshot_mode = 1
 manual_vote = False
@@ -149,19 +224,22 @@ def ensure_selenium():
 def log_msg(msg):
     now = datetime.datetime.now()
     timestamp = now.strftime("%H:%M:%S.") + f"{now.microsecond // 1000:03d}"
-    log_line = f"[{timestamp}] {msg}"
-    execution_logs.append(log_line)
-    try:
-        print(log_line)
-    except UnicodeEncodeError:
-        enc = getattr(sys.stdout, "encoding", None) or "ascii"
-        safe_line = log_line.encode(enc, errors="replace").decode(enc, errors="replace")
+    tag = get_worker_tag()
+    prefix = f"[{timestamp}] [{tag}] " if tag else f"[{timestamp}] "
+    log_line = f"{prefix}{msg}"
+    with log_lock:
+        execution_logs.append(log_line)
         try:
-            print(safe_line)
+            print(log_line)
+        except UnicodeEncodeError:
+            enc = getattr(sys.stdout, "encoding", None) or "ascii"
+            safe_line = log_line.encode(enc, errors="replace").decode(enc, errors="replace")
+            try:
+                print(safe_line)
+            except Exception:
+                pass
         except Exception:
             pass
-    except Exception:
-        pass
 
 
 def clean_filename(text):
@@ -173,3 +251,20 @@ def get_executable_dir():
         return os.path.dirname(sys.executable)
     else:
         return os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+
+
+class _ThreadLocalStateModule(types.ModuleType):
+    """將 state.driver 透明代理至執行緒隔離儲存，使既有單執行緒與多 Worker 並行程式碼無縫相容。"""
+
+    @property
+    def driver(self):
+        return get_current_driver()
+
+    @driver.setter
+    def driver(self, value):
+        set_current_driver(value)
+
+
+_mod_self = sys.modules.get(__name__)
+if _mod_self is not None and not isinstance(_mod_self, _ThreadLocalStateModule):
+    _mod_self.__class__ = _ThreadLocalStateModule

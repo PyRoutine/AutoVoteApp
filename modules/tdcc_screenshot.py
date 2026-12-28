@@ -5,12 +5,14 @@ import glob
 import time
 import base64
 import datetime
+import threading
 from concurrent.futures import ThreadPoolExecutor
 from modules import state
 from modules.storage import generate_combined_egift_file
 from modules.tdcc_browser import pass_active_form
 
 _save_executor = ThreadPoolExecutor(max_workers=2)
+_save_futures_lock = threading.Lock()
 _pending_save_futures = []
 
 
@@ -23,8 +25,9 @@ def _write_png_bytes(file_path, data):
 def flush_screenshot_saves():
     """等待所有背景寫檔中的截圖落盤完成。"""
     global _pending_save_futures
-    futures = _pending_save_futures
-    _pending_save_futures = []
+    with _save_futures_lock:
+        futures = _pending_save_futures
+        _pending_save_futures = []
     for fut in futures:
         try:
             fut.result(timeout=15)
@@ -117,7 +120,8 @@ def screenshot(user_id, info, override_name=None):
             png_bytes = None
 
         if png_bytes is not None:
-            _pending_save_futures.append(_save_executor.submit(_write_png_bytes, save_path, png_bytes))
+            with _save_futures_lock:
+                _pending_save_futures.append(_save_executor.submit(_write_png_bytes, save_path, png_bytes))
         else:
             from PIL import Image
             body_el = state.driver.find_element(state.By.TAG_NAME, "body")
@@ -139,10 +143,7 @@ def screenshot(user_id, info, override_name=None):
 
 
 def _ensure_session_result_bucket(user_id):
-    if user_id not in state.session_results:
-        state.session_results[user_id] = {'success': [], 'fail_vote': [], 'fail_screenshot': [], 'success_screenshot': []}
-    if 'success_screenshot' not in state.session_results[user_id]:
-        state.session_results[user_id]['success_screenshot'] = []
+    state.ensure_session_result_bucket(user_id)
 
 
 def _process_single_row_screenshot(user_id, stock_id, row_index, matching_rows_count, base_wait, poll_wait, name_suffix_index=None):
@@ -162,17 +163,17 @@ def _process_single_row_screenshot(user_id, stock_id, row_index, matching_rows_c
 
     if "未投票" in row_status_text:
         state.log_msg(f"[{stock_id}] 第 {name_suffix_index} 筆狀態為「未投票」，跳過截圖任務。")
-        state.session_results[user_id]['fail_screenshot'].append(f"{stock_id} (未投票)")
+        state.append_session_result(user_id, 'fail_screenshot', f"{stock_id} (未投票)")
         return 2
 
     tds = current_row.find_elements(state.By.TAG_NAME, 'td')
     if len(tds) >= 5:
         egift_text = tds[4].text.strip()
         if "Y" in egift_text:
-            state.session_egift_count += 1
+            state.increment_egift_count(1)
             state.log_msg(f"[{stock_id}] 第 {name_suffix_index} 筆符合 E-Gift 資格，跳過截圖！")
             report_text = f"{stock_id} (E-Gift免截圖)"
-            state.session_results[user_id]['success_screenshot'].append(report_text)
+            state.append_session_result(user_id, 'success_screenshot', report_text)
             return 0
 
     parts = row_status_text.split(" ")
@@ -199,7 +200,7 @@ def _process_single_row_screenshot(user_id, stock_id, row_index, matching_rows_c
 
         if glob.glob(pattern_mode1) or glob.glob(pattern_mode2):
             state.log_msg(f"[{stock_id_str}] [{current_user_name}] 圖片已存在，提前跳過截圖。")
-            state.session_results[user_id]['success_screenshot'].append(f"{report_text} (已存在跳過)")
+            state.append_session_result(user_id, 'success_screenshot', f"{report_text} (已存在跳過)")
             return 0
     # ===========================================================================
 
@@ -264,7 +265,7 @@ def _process_single_row_screenshot(user_id, stock_id, row_index, matching_rows_c
 
     if not page_loaded:
         state.log_msg(f"[{stock_id}] 第 {name_suffix_index} 筆進入內頁失敗，跳過截圖")
-        state.session_results[user_id]['fail_screenshot'].append(report_text)
+        state.append_session_result(user_id, 'fail_screenshot', report_text)
         return 2
 
     try:
@@ -343,7 +344,7 @@ def _process_single_row_screenshot(user_id, stock_id, row_index, matching_rows_c
 
         if glob.glob(pattern_mode1_real) or glob.glob(pattern_mode2_real):
             state.log_msg(f"[{stock_id_str}] [{actual_display_name}] 圖片已存在，跳過重複截圖。")
-            state.session_results[user_id]['success_screenshot'].append(f"{report_text} (已存在跳過)")
+            state.append_session_result(user_id, 'success_screenshot', f"{report_text} (已存在跳過)")
             try:
                 state.driver.execute_script("arguments[0].click();", state.driver.find_element(state.By.CSS_SELECTOR, 'button[onclick="back(); return false;"]'))
             except Exception:
@@ -358,10 +359,10 @@ def _process_single_row_screenshot(user_id, stock_id, row_index, matching_rows_c
     res = screenshot(user_id, voteinfo, override_name=actual_display_name)
     row_code = 0
     if res != 0:
-        state.session_results[user_id]['fail_screenshot'].append(report_text)
+        state.append_session_result(user_id, 'fail_screenshot', report_text)
         row_code = 1
     else:
-        state.session_results[user_id]['success_screenshot'].append(report_text)
+        state.append_session_result(user_id, 'success_screenshot', report_text)
 
     try:
         state.driver.execute_script("arguments[0].click();", state.driver.find_element(state.By.CSS_SELECTOR, 'button[onclick="back(); return false;"]'))
@@ -442,7 +443,7 @@ def auto_screenshot(user_id, stock_id):
 
         if matching_rows_count == 0:
             state.log_msg(f"找不到代號: {stock_id}")
-            state.session_results[user_id]['fail_screenshot'].append(stock_id)
+            state.append_session_result(user_id, 'fail_screenshot', stock_id)
             return 2
 
         final_return_code = 0
@@ -458,7 +459,7 @@ def auto_screenshot(user_id, stock_id):
                     final_return_code = 2
             except Exception as e:
                 state.log_msg(f"第 {row_index} 筆流程錯誤: {e}")
-                state.session_results[user_id]['fail_screenshot'].append(f"{stock_id} (第 {row_index} 筆)")
+                state.append_session_result(user_id, 'fail_screenshot', f"{stock_id} (第 {row_index} 筆)")
                 final_return_code = 1
                 continue
 
@@ -466,7 +467,7 @@ def auto_screenshot(user_id, stock_id):
 
     except Exception as e:
         state.log_msg(f"流程錯誤: {e}")
-        state.session_results[user_id]['fail_screenshot'].append(stock_id)
+        state.append_session_result(user_id, 'fail_screenshot', stock_id)
         return 1
 
 
@@ -772,7 +773,7 @@ var done = arguments[arguments.length - 1];
     }
 
     var allItems = page1Items.concat(probe.items);
-    var batchSize = 3;
+    var batchSize = (arguments.length > 1 && typeof arguments[0] === 'number' && arguments[0] >= 1) ? Math.floor(arguments[0]) : 3;
     for (var p = 3; p <= totalPages; p += batchSize) {
         var batch = [];
         for (var q = p; q < p + batchSize && q <= totalPages; q++) {
@@ -800,13 +801,15 @@ var done = arguments[arguments.length - 1];
 def _try_fetch_all_egifts():
     """嘗試使用同 Session fetch() + DOMParser 一次掃描全部 E-Gift 分頁，
     若不支援或探測驗證未通過則回傳 None 以自動退回逐頁點擊模式。
+    多帳號並行時自動收斂為單頁依序 fetch（batch_size=1）以降低瞬間併發請求數。
     """
     try:
         state.driver.set_script_timeout(30)
     except Exception:
         pass
+    batch_size = 1 if getattr(state, "active_parallel_workers", 1) > 1 else 3
     try:
-        res = state.driver.execute_async_script(_JS_EGIFT_FETCH_ALL)
+        res = state.driver.execute_async_script(_JS_EGIFT_FETCH_ALL, batch_size)
     except Exception as e:
         state.log_msg(f"E-Gift fetch 模式執行失敗 ({e})，改用逐頁點擊模式...")
         return None
@@ -943,7 +946,8 @@ def scan_egifts_and_save(user_id):
     user_egift_list = sorted(user_egift_list, key=lambda x: x['date'])
 
     # 存入全域紀錄中
-    state.all_egift_records[user_name] = user_egift_list
+    with state.results_lock:
+        state.all_egift_records[user_name] = user_egift_list
 
     # 產出實體檔案
     generate_combined_egift_file()

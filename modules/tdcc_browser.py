@@ -1,7 +1,15 @@
+import os
 import time
+import shutil
+import tempfile
+import threading
 import subprocess
 import ctypes
 from modules import state
+
+_profiles_lock = threading.Lock()
+_driver_profiles = {}  # id(drv) -> profile_dir
+LOGIN_RELEASE_COOLDOWN_SEC = 0.8  # 多開並行時，登入釋放鎖前的錯開緩衝（降低網站限流風險）
 
 # 僅封鎖非必要第三方追蹤/廣告與影音資源，確保 TDCC 版面與本機憑證元件通訊不受影響
 _CDP_BLOCKED_URLS = (
@@ -43,21 +51,114 @@ def _disable_cdp_resource_blocking(drv):
         pass
 
 
-def force_quit_driver(driver_instance=None):
-    creation_flags = getattr(subprocess, 'CREATE_NO_WINDOW', 0)
+def _extract_driver_pid(driver_instance):
+    if driver_instance is None:
+        return None
+    pid = getattr(driver_instance, "_autovote_service_pid", None)
+    if pid:
+        return pid
     try:
-        subprocess.run("taskkill /F /IM msedge.exe /T", shell=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, creationflags=creation_flags)
-        subprocess.run("taskkill /F /IM msedgedriver.exe /T", shell=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, creationflags=creation_flags)
+        proc = getattr(getattr(driver_instance, "service", None), "process", None)
+        if proc is not None and getattr(proc, "pid", None):
+            return proc.pid
+    except Exception:
+        pass
+    return None
+
+
+def _cleanup_profile_dir(profile_dir):
+    if not profile_dir:
+        return
+    for _ in range(3):
+        if not os.path.exists(profile_dir):
+            return
+        try:
+            shutil.rmtree(profile_dir, ignore_errors=False)
+            return
+        except Exception:
+            time.sleep(0.2)
+    try:
+        shutil.rmtree(profile_dir, ignore_errors=True)
     except Exception:
         pass
 
 
-def get_driver():
+def _kill_process_tree_by_pid(pid):
+    """僅針對指定 driver PID 及其子行程精準終止，絕不誤殺其他 Worker 或使用者自己的 Edge。"""
+    if not pid:
+        return
+    creation_flags = getattr(subprocess, 'CREATE_NO_WINDOW', 0)
+    try:
+        if os.name == "nt":
+            subprocess.run(
+                ["taskkill", "/F", "/PID", str(int(pid)), "/T"],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                creationflags=creation_flags,
+                timeout=8,
+            )
+        else:
+            os.kill(int(pid), 9)
+    except Exception:
+        pass
+
+
+def force_quit_driver(driver_instance=None):
+    """安全關閉單一瀏覽器實例：優先 driver.quit()，僅於異常卡死時依該實例 PID 精準清理並移除暫存 Profile。"""
+    target = driver_instance if driver_instance is not None else state.driver
+    if target is None:
+        return
+
+    service_pid = _extract_driver_pid(target)
+    profile_dir = getattr(target, "_autovote_profile_dir", None)
+    with _profiles_lock:
+        mapped_dir = _driver_profiles.pop(id(target), None)
+        if not profile_dir:
+            profile_dir = mapped_dir
+
+    quit_done = threading.Event()
+    quit_failed = [False]
+
+    def _do_quit():
+        try:
+            target.quit()
+        except Exception:
+            quit_failed[0] = True
+        finally:
+            quit_done.set()
+
+    t = threading.Thread(target=_do_quit, daemon=True)
+    t.start()
+    finished = quit_done.wait(timeout=5.0)
+
+    if (not finished) or quit_failed[0]:
+        _kill_process_tree_by_pid(service_pid)
+    elif service_pid:
+        # 若 service process 仍存活，精準補清該 PID（不動其他 Edge）
+        try:
+            proc = getattr(getattr(target, "service", None), "process", None)
+            if proc is not None and proc.poll() is None:
+                _kill_process_tree_by_pid(service_pid)
+        except Exception:
+            pass
+
+    _cleanup_profile_dir(profile_dir)
+
+
+def get_driver(worker_id=None):
     state.ensure_selenium()
     edge_options = state.Options()
     edge_options.page_load_strategy = 'eager'
     edge_options.add_experimental_option("excludeSwitches", ["enable-automation"])
     edge_options.add_experimental_option('useAutomationExtension', False)
+
+    # 每個實例使用獨立暫存 Profile，確保 Cookie / Session / Cache 100% 隔離
+    tag = f"w{worker_id}" if worker_id is not None else "single"
+    profile_dir = tempfile.mkdtemp(prefix=f"autovote_edge_{tag}_")
+    edge_options.add_argument(f"--user-data-dir={profile_dir}")
+    edge_options.add_argument("--no-first-run")
+    edge_options.add_argument("--no-default-browser-check")
+
     edge_options.add_argument("--disable-infobars")
     edge_options.add_argument("--disable-notifications")
     edge_options.add_argument("--disable-gpu")
@@ -77,18 +178,30 @@ def get_driver():
     edge_options.add_experimental_option("prefs", prefs)
     try:
         drv = state.webdriver.Edge(options=edge_options)
+        drv._autovote_profile_dir = profile_dir
+        try:
+            proc = getattr(getattr(drv, "service", None), "process", None)
+            drv._autovote_service_pid = proc.pid if proc is not None else None
+        except Exception:
+            drv._autovote_service_pid = None
+        with _profiles_lock:
+            _driver_profiles[id(drv)] = profile_dir
+
         try:
             screen_w = ctypes.windll.user32.GetSystemMetrics(0)
             screen_h = ctypes.windll.user32.GetSystemMetrics(1)
+            cascade_idx = max(0, (int(worker_id) - 1)) if worker_id is not None else 0
+            offset_x = cascade_idx * 48
+            offset_y = cascade_idx * 36
 
             if screen_w > 1600:
-                drv.set_window_position(0, 0)
+                drv.set_window_position(min(offset_x, max(0, screen_w - 1550)), min(offset_y, max(0, screen_h - 1000)))
                 drv.set_window_size(1550, 1000)
             else:
                 target_w = int(screen_w * 0.9)
                 target_h = int(screen_h * 0.9)
-                pos_x = int((screen_w - target_w) / 6)
-                pos_y = int((screen_h - target_h) / 5)
+                pos_x = min(int((screen_w - target_w) / 6) + offset_x, max(0, screen_w - target_w))
+                pos_y = min(int((screen_h - target_h) / 5) + offset_y, max(0, screen_h - target_h))
                 drv.set_window_position(pos_x, pos_y)
                 drv.set_window_size(target_w, target_h)
         except Exception:
@@ -106,6 +219,7 @@ def get_driver():
 
         return drv
     except Exception as e:
+        _cleanup_profile_dir(profile_dir)
         state.log_msg(f"瀏覽器啟動遇到問題: {e}")
         raise e
 
@@ -319,14 +433,14 @@ def _cleanup_post_login_popups(max_rounds=3):
         time.sleep(0.2)
 
 
-def autoLogin(user_ID, current_login_type="券商網路下單憑證"):
+def _auto_login_locked_core(user_ID, current_login_type="券商網路下單憑證"):
+    """需於憑證互斥鎖內執行的核心登入流程（從開啟登入頁到憑證驗證跳轉成功）。"""
     state.ensure_selenium()
     state.log_msg(f"正在為您登入帳號: {user_ID} ({current_login_type})")
 
     # 登入前確保關閉 CDP 網路阻擋，避免任何干擾本機憑證元件簽章的風險
     _disable_cdp_resource_blocking(state.driver)
 
-    base_wait = 0.1 * state.vote_speed
     poll_wait = 0.25
     try:
         state.driver.set_page_load_timeout(30)
@@ -432,18 +546,7 @@ def autoLogin(user_ID, current_login_type="券商網路下單憑證"):
                 else ("login/shareholder" not in current_url and current_url != "")
             )
             if login_success:
-                # 登入成功後再啟用 CDP 靜態資源阻擋，完全不影響憑證簽章
-                _enable_cdp_resource_blocking(state.driver)
-                # 若跳轉到同意條款或彈窗頁，先快速清一次再進總表
-                _cleanup_post_login_popups(max_rounds=3)
-                if "tc_estock_welshas" not in (state.driver.current_url or ""):
-                    state.driver.get("https://stockservices.tdcc.com.tw/evote/shareholder/000/tc_estock_welshas.html")
-                _cleanup_post_login_popups(max_rounds=2)
-                try:
-                    state.driver.execute_script("document.body.style.zoom = '100%'")
-                except Exception:
-                    pass
-                break
+                return
         except Exception:
             pass
 
@@ -519,3 +622,31 @@ def autoLogin(user_ID, current_login_type="券商網路下單憑證"):
             raise
         except Exception:
             pass
+
+
+def autoLogin(user_ID, current_login_type="券商網路下單憑證"):
+    """執行登入：透過 state.cert_lock 確保同一時間僅一個帳號存取本機憑證元件；
+    登入跳轉成功後立刻釋放鎖，讓其餘 Worker 開始登入，本 Worker 則於鎖外並行處理後續作業。
+    """
+    is_parallel = getattr(state, "active_parallel_workers", 1) > 1
+    if is_parallel:
+        state.log_msg(f"排隊等待憑證登入通道: {user_ID}...")
+    with state.cert_lock:
+        try:
+            _auto_login_locked_core(user_ID, current_login_type=current_login_type)
+        finally:
+            # 多開並行時，釋放登入鎖前保留短暫錯開緩衝，避免同毫秒連發多筆登入請求
+            if getattr(state, "active_parallel_workers", 1) > 1 and LOGIN_RELEASE_COOLDOWN_SEC > 0:
+                time.sleep(LOGIN_RELEASE_COOLDOWN_SEC)
+
+    # 登入成功後再啟用 CDP 靜態資源阻擋，完全不影響憑證簽章
+    _enable_cdp_resource_blocking(state.driver)
+    # 若跳轉到同意條款或彈窗頁，先快速清一次再進總表
+    _cleanup_post_login_popups(max_rounds=3)
+    try:
+        if "tc_estock_welshas" not in (state.driver.current_url or ""):
+            state.driver.get("https://stockservices.tdcc.com.tw/evote/shareholder/000/tc_estock_welshas.html")
+        _cleanup_post_login_popups(max_rounds=2)
+        state.driver.execute_script("document.body.style.zoom = '100%'")
+    except Exception:
+        pass

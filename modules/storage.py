@@ -25,6 +25,8 @@ def load_config_from_disk():
                         state.vote_speed = float(line.split(":::")[1])
                     if "shot_speed:::" in line:
                         state.shot_speed = float(line.split(":::")[1])
+                    if "parallel_workers:::" in line:
+                        state.parallel_workers = state.clamp_parallel_workers(line.split(":::")[1].strip())
                     if "login_type:::" in line:
                         state.login_type = line.split(":::")[1]
                     if "disclaimer_agreed:::" in line:
@@ -115,6 +117,7 @@ def save_config_to_disk():
         f.write(f"name_source_mode:::{state.name_source_mode}\n")
         f.write(f"vote_speed:::{state.vote_speed}\n")
         f.write(f"shot_speed:::{state.shot_speed}\n")
+        f.write(f"parallel_workers:::{state.clamp_parallel_workers(state.parallel_workers)}\n")
         f.write(f"login_type:::{state.login_type}\n")
         f.write(f"disclaimer_agreed:::{state.disclaimer_agreed}\n")
         f.write(f"main_window_geom:::{state.main_window_geom}\n")
@@ -136,25 +139,31 @@ def save_config_to_disk():
 
 def write_voteinfolist(voteinfolist=None, user_id=None):
     target = state.voteinfolist if voteinfolist is None else voteinfolist
-    base = os.path.join(state.CONFIG_DIR, "queue_data")
-    if not os.path.exists(base):
-        os.makedirs(base)
-    if user_id is not None:
-        if user_id not in target:
-            return
-        items = [(user_id, target[user_id])]
-    else:
-        items = target.items()
-    for uid, stock_data in items:
-        safe_dirname = get_anonymous_dirname(uid)
-        user_path = os.path.join(base, safe_dirname)
-        if not os.path.exists(user_path):
-            os.makedirs(user_path)
-        with open(os.path.join(user_path, "pending_queue.txt"), 'w', encoding='utf-8') as f:
-            if isinstance(stock_data, list):
-                f.writelines([f"{sid},0\n" for sid in stock_data])
+    with state.io_lock:
+        base = os.path.join(state.CONFIG_DIR, "queue_data")
+        if not os.path.exists(base):
+            os.makedirs(base, exist_ok=True)
+        with state.results_lock:
+            if user_id is not None:
+                if user_id not in target:
+                    return
+                raw_data = target[user_id]
+                items = [(user_id, list(raw_data) if isinstance(raw_data, list) else dict(raw_data))]
             else:
-                f.writelines([f"{sid},{count}\n" for sid, count in stock_data.items()])
+                items = [
+                    (uid, list(data) if isinstance(data, list) else dict(data))
+                    for uid, data in target.items()
+                ]
+        for uid, stock_data in items:
+            safe_dirname = get_anonymous_dirname(uid)
+            user_path = os.path.join(base, safe_dirname)
+            if not os.path.exists(user_path):
+                os.makedirs(user_path, exist_ok=True)
+            with open(os.path.join(user_path, "pending_queue.txt"), 'w', encoding='utf-8') as f:
+                if isinstance(stock_data, list):
+                    f.writelines([f"{sid},0\n" for sid in stock_data])
+                else:
+                    f.writelines([f"{sid},{count}\n" for sid, count in stock_data.items()])
 
 
 def generate_combined_egift_file():
@@ -163,25 +172,28 @@ def generate_combined_egift_file():
     file_path = os.path.join(exe_dir, "E-Gift領取清單.txt")
 
     try:
-        with open(file_path, "w", encoding="utf-8") as f:
-            f.write("=== E-Gift 領取清單 ===\n")
-            f.write(f"最後更新時間: {datetime.datetime.now().strftime('%Y-%m-%d %H:%M:%S')}\n")
-            f.write("=" * 40 + "\n\n")
+        with state.results_lock:
+            records_snapshot = {k: list(v) for k, v in state.all_egift_records.items()}
+        with state.io_lock:
+            with open(file_path, "w", encoding="utf-8") as f:
+                f.write("=== E-Gift 領取清單 ===\n")
+                f.write(f"最後更新時間: {datetime.datetime.now().strftime('%Y-%m-%d %H:%M:%S')}\n")
+                f.write("=" * 40 + "\n\n")
 
-            if not state.all_egift_records:
-                f.write("目前尚無任何 E-Gift 紀錄。\n")
-                return
+                if not records_snapshot:
+                    f.write("目前尚無任何 E-Gift 紀錄。\n")
+                    return
 
-            # 依序寫入每個戶名的資料
-            for user_name, egifts in state.all_egift_records.items():
-                f.write(f"【 戶名：{user_name} 】\n")
-                f.write("-" * 40 + "\n")
-                if egifts:
-                    for item in egifts:
-                        f.write(f"{item['stock']} - 開始領取日: {item['date']}\n")
-                else:
-                    f.write("無符合資格的項目。\n")
-                f.write("\n")  # 戶名之間的空行
+                # 依序寫入每個戶名的資料
+                for user_name, egifts in records_snapshot.items():
+                    f.write(f"【 戶名：{user_name} 】\n")
+                    f.write("-" * 40 + "\n")
+                    if egifts:
+                        for item in egifts:
+                            f.write(f"{item['stock']} - 開始領取日: {item['date']}\n")
+                    else:
+                        f.write("無符合資格的項目。\n")
+                    f.write("\n")  # 戶名之間的空行
     except Exception as e:
         state.log_msg(f"儲存合併 E-Gift 清單失敗: {e}")
 
@@ -239,6 +251,7 @@ def generate_session_report(start_t=None, end_t=None, count=0):
             f.write(f"【執行環境設定】\n")
             f.write(f"  - 程式版本: v{_rpt_ver} (頻道: {state.update_channel})\n")
             f.write(f"  - 登入方式: 依各帳號設定獨立切換\n")
+            f.write(f"  - 多帳號並行數: {state.clamp_parallel_workers(state.parallel_workers)}\n")
             f.write(f"  - 投票操作速率: {state.vote_speed}\n")
             f.write(f"  - 截圖等待速率: {state.shot_speed}\n")
             # --------------------------

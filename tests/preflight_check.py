@@ -165,6 +165,8 @@ class PreflightTests(unittest.TestCase):
         self.assertIn("憑證簽章中", voting_src, "缺少投票頁憑證簽章防連點偵測")
         self.assertIn("elementFromPoint", voting_src, "缺少投票頁遮罩防穿透點擊檢查")
         self.assertIn("comfirmDialog_okBtn", browser_src, "缺少重複登入確認視窗自動處理")
+        self.assertIn("cert_lock", browser_src, "缺少登入憑證互斥鎖保護")
+        self.assertNotIn("taskkill /F /IM msedge.exe", browser_src, "不應使用全域 taskkill msedge.exe 誤殺其他實例")
         self.assertIn("_auto_select_cert_dialog", revoke_src, "缺少撤銷多帳號憑證視窗自動選取")
         self.assertIn("batch_auto_screenshot", shot_src, "缺少列表批次免搜尋截圖函式")
 

@@ -10,6 +10,7 @@ var manualVote = arguments[1];
 var acceptList = arguments[2] || [];
 var oppositeList = arguments[3] || [];
 var abstainList = arguments[4] || [];
+var deferFinish = !!arguments[5];
 
 function isVisible(el) {
     if (!el) return false;
@@ -90,6 +91,9 @@ if (isVisible(msgBtn)) {
 // 5. 處理完成按鈕 (doProcess) -> 最後一步
 var finishBtn = document.querySelector('button[onclick="doProcess();"]');
 if (isClickable(finishBtn)) {
+    if (deferFinish) {
+        return { action: 'finish_ready', hasHiddenRobot: hasHiddenRobot };
+    }
     finishBtn.click();
     return { action: 'finish', hasHiddenRobot: hasHiddenRobot };
 }
@@ -196,6 +200,7 @@ def voting():
         try:
             time.sleep(poll_wait)
 
+            is_parallel = getattr(state, "active_parallel_workers", 1) > 1
             res = state.driver.execute_script(
                 _JS_VOTING_STEP,
                 state.default_vote,
@@ -203,6 +208,7 @@ def voting():
                 state.accept_list,
                 state.opposite_list,
                 state.abstain_list,
+                is_parallel,
             ) or {}
 
             action = res.get("action", "idle")
@@ -225,7 +231,32 @@ def voting():
             if res.get("clickedManual"):
                 state.log_msg("已依據關鍵字清單執行手動投票。")
 
-            if action == "finish":
+            if action == "finish_ready":
+                state.log_msg("偵測到『完成投票』按鈕，排隊取得憑證簽章通道後送出...")
+                with state.cert_lock:
+                    clicked_ok = state.driver.execute_script("""
+                        var btn = document.querySelector('button[onclick="doProcess();"]');
+                        if (btn) { btn.click(); return true; }
+                        return false;
+                    """)
+                    if clicked_ok:
+                        # 短暫等待憑證簽章遮罩完成再釋放鎖，避免多開簽章衝突
+                        sign_wait_start = time.time()
+                        while time.time() - sign_wait_start < 6.0:
+                            time.sleep(0.25)
+                            try:
+                                still_signing = state.driver.execute_script("""
+                                    var t = document.body ? (document.body.innerText || '') : '';
+                                    return t.indexOf('憑證簽章中') !== -1;
+                                """)
+                                if not still_signing:
+                                    break
+                            except Exception:
+                                break
+                        state.log_msg("已送出『完成投票』！")
+                        return True
+                continue
+            elif action == "finish":
                 state.log_msg("偵測到『完成投票』按鈕，點擊送出！")
                 return True
             elif action == "robot_close":
@@ -271,8 +302,7 @@ def autovote(user_ID):
     except Exception:
         pass
 
-    if user_ID not in state.session_results:
-        state.session_results[user_ID] = {'success': [], 'fail_vote': [], 'fail_screenshot': [], 'success_screenshot': []}
+    state.ensure_session_result_bucket(user_ID)
 
     failed_attempts = set()
     base_wait = 0.1 * state.vote_speed
@@ -354,18 +384,19 @@ def autovote(user_ID):
                                     record_text = f"{target_stock_id} {target_stock_name}".strip()
 
                                     if is_success:
-                                        if user_ID not in state.voteinfolist:
-                                            state.voteinfolist[user_ID] = {}
-                                        if isinstance(state.voteinfolist[user_ID], list):
-                                            state.voteinfolist[user_ID] = {sid: 0 for sid in state.voteinfolist[user_ID]}
+                                        with state.results_lock:
+                                            if user_ID not in state.voteinfolist:
+                                                state.voteinfolist[user_ID] = {}
+                                            if isinstance(state.voteinfolist[user_ID], list):
+                                                state.voteinfolist[user_ID] = {sid: 0 for sid in state.voteinfolist[user_ID]}
 
-                                        if target_stock_id not in state.voteinfolist[user_ID]:
-                                            state.voteinfolist[user_ID][target_stock_id] = 0
+                                            if target_stock_id not in state.voteinfolist[user_ID]:
+                                                state.voteinfolist[user_ID][target_stock_id] = 0
                                         write_voteinfolist(state.voteinfolist, user_id=user_ID)
-                                        state.session_results[user_ID]['success'].append(record_text)
+                                        state.append_session_result(user_ID, 'success', record_text)
                                         state.log_msg(f"[{target_stock_id}] 投票成功！")
                                     else:
-                                        state.session_results[user_ID]['fail_vote'].append(record_text)
+                                        state.append_session_result(user_ID, 'fail_vote', record_text)
                                         state.log_msg(f"[{target_stock_id}] 投票未完成")
                                         failed_attempts.add(target_stock_id)
 

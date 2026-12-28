@@ -631,6 +631,25 @@ def build_main_widgets(
     _build_stepper(spd_row, "截圖速度", app.shot_speed_var)
     tk.Label(spd_row, text="(越小越快)", font=F_BODY, bg=THEME["card_bg"], fg=THEME["text_muted"]).pack(side="left")
 
+    worker_frame = tk.Frame(card_pref, bg=THEME["card_bg"])
+    worker_frame.pack(fill="x", pady=(2, 6))
+    tk.Label(worker_frame, text="多帳號並行數：", font=F_BOLD, bg=THEME["card_bg"], fg=THEME["text_sec"]).pack(anchor="w", pady=(0, 2))
+    rw_wrap = tk.Frame(worker_frame, bg=THEME["card_bg"])
+    rw_wrap.pack(fill="x")
+    ttk.Radiobutton(rw_wrap, text="1 (序列穩定)", variable=app.parallel_workers_var, value=1, style="Modern.TRadiobutton").pack(side="left", padx=(4, 12))
+    ttk.Radiobutton(rw_wrap, text="2 (建議並行)", variable=app.parallel_workers_var, value=2, style="Modern.TRadiobutton").pack(side="left", padx=(0, 12))
+    ttk.Radiobutton(rw_wrap, text="3 (高速)", variable=app.parallel_workers_var, value=3, style="Modern.TRadiobutton").pack(side="left")
+    tk.Label(
+        worker_frame,
+        text="※ 建議設 2 以降低網站限流風險；登入與憑證簽章自動排隊，撤銷模式固定單執行緒。",
+        font=F_BODY,
+        bg=THEME["card_bg"],
+        fg=THEME["text_muted"],
+        anchor="w",
+        justify="left",
+        wraplength=420,
+    ).pack(fill="x", pady=(2, 0))
+
     file_frame = tk.Frame(card_pref, bg=THEME["card_bg"])
     file_frame.pack(fill="x", pady=(2, 6))
     tk.Label(file_frame, text="截圖存檔方式：", font=F_BOLD, bg=THEME["card_bg"], fg=THEME["text_sec"]).pack(anchor="w", pady=(0, 2))
