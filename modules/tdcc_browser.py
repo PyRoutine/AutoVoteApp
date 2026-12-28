@@ -24,10 +24,21 @@ _CDP_BLOCKED_URLS = (
 
 
 def _enable_cdp_resource_blocking(drv):
-    """透過 CDP 阻擋非必要靜態資源（第三方追蹤/廣告/影音），減少網路負載且不影響截圖與憑證通訊。"""
+    """透過 CDP 阻擋非必要靜態資源（第三方追蹤/廣告/影音），僅於登入完成後啟用，確保憑證簽章通訊完全不受影響。"""
+    if not getattr(state, "enable_cdp_block", True):
+        return
     try:
         drv.execute_cdp_cmd("Network.enable", {})
         drv.execute_cdp_cmd("Network.setBlockedURLs", {"urls": list(_CDP_BLOCKED_URLS)})
+    except Exception:
+        pass
+
+
+def _disable_cdp_resource_blocking(drv):
+    """登入前關閉 CDP 資源阻擋，確保券商憑證／自然人憑證簽章流程使用完全原生的網路堆疊。"""
+    try:
+        drv.execute_cdp_cmd("Network.setBlockedURLs", {"urls": []})
+        drv.execute_cdp_cmd("Network.disable", {})
     except Exception:
         pass
 
@@ -92,9 +103,6 @@ def get_driver():
             })
         except Exception:
             pass
-
-        if getattr(state, "enable_cdp_block", True):
-            _enable_cdp_resource_blocking(drv)
 
         return drv
     except Exception as e:
@@ -315,8 +323,11 @@ def autoLogin(user_ID, current_login_type="券商網路下單憑證"):
     state.ensure_selenium()
     state.log_msg(f"正在為您登入帳號: {user_ID} ({current_login_type})")
 
+    # 登入前確保關閉 CDP 網路阻擋，避免任何干擾本機憑證元件簽章的風險
+    _disable_cdp_resource_blocking(state.driver)
+
     base_wait = 0.1 * state.vote_speed
-    poll_wait = min(0.06, max(0.03, base_wait * 0.5))
+    poll_wait = 0.25
     try:
         state.driver.set_page_load_timeout(30)
         state.driver.set_script_timeout(30)
@@ -329,7 +340,8 @@ def autoLogin(user_ID, current_login_type="券商網路下單憑證"):
     except Exception:
         pass
 
-    input_timeout = max(2.0, 10.0 * state.vote_speed)
+    # 等待登入頁與憑證簽章腳本完整載入 (readyState === 'complete')，避免 eager 過早點擊導致憑證簽章卡死
+    input_timeout = max(5.0, 10.0 * state.vote_speed)
     start_wait = time.time()
     while time.time() - start_wait < input_timeout:
         try:
@@ -347,23 +359,28 @@ def autoLogin(user_ID, current_login_type="券商網路下單憑證"):
                 var robotBtn = document.querySelector('button[onclick="$.modal.close();return false;"]');
                 if (isVisible(robotBtn)) { robotBtn.click(); closed = closed || 'robot'; }
                 var idInput = document.querySelector('[name="pageIdNo"]');
-                return { closed: closed, hasInput: isVisible(idInput) };
+                var loginBtn = document.getElementById('loginBtn');
+                return {
+                    closed: closed,
+                    ready: document.readyState === 'complete',
+                    hasInput: isVisible(idInput) && isVisible(loginBtn)
+                };
             """) or {}
             if page_state.get("closed") == "msg":
                 state.log_msg("首頁偵測到系統對話框 (機器人驗證)，嘗試關閉...")
-                time.sleep(0.05)
+                time.sleep(0.1)
             elif page_state.get("closed") == "robot":
                 state.log_msg("首頁偵測到機器人驗證/系統提示，嘗試關閉...")
-                time.sleep(0.05)
+                time.sleep(0.1)
 
-            if page_state.get("hasInput"):
+            if page_state.get("ready") and page_state.get("hasInput"):
                 id_el = state.driver.find_element(state.By.NAME, "pageIdNo")
                 id_el.clear()
                 id_el.send_keys(user_ID)
                 break
         except Exception:
             pass
-        time.sleep(poll_wait)
+        time.sleep(0.1)
 
     try:
         state.log_msg(f"選擇登入方式: {current_login_type}")
@@ -371,6 +388,7 @@ def autoLogin(user_ID, current_login_type="券商網路下單憑證"):
     except Exception:
         pass
 
+    time.sleep(0.15)
     try:
         state.driver.find_element(state.By.ID, 'loginBtn').click()
     except Exception:
@@ -414,6 +432,8 @@ def autoLogin(user_ID, current_login_type="券商網路下單憑證"):
                 else ("login/shareholder" not in current_url and current_url != "")
             )
             if login_success:
+                # 登入成功後再啟用 CDP 靜態資源阻擋，完全不影響憑證簽章
+                _enable_cdp_resource_blocking(state.driver)
                 # 若跳轉到同意條款或彈窗頁，先快速清一次再進總表
                 _cleanup_post_login_popups(max_rounds=3)
                 if "tc_estock_welshas" not in (state.driver.current_url or ""):
@@ -427,7 +447,7 @@ def autoLogin(user_ID, current_login_type="券商網路下單憑證"):
         except Exception:
             pass
 
-        # 3. 單次 JS 檢查系統維護、機器人驗證彈窗、與登入中雜項彈窗
+        # 3. 單次 JS 檢查系統維護與機器人驗證彈窗（若正在「憑證簽章中」則不干擾簽章對話框）
         try:
             status = state.driver.execute_script("""
                 function isVisible(el) {
@@ -440,6 +460,9 @@ def autoLogin(user_ID, current_login_type="券商網路下單憑證"):
                 var bodyTxt = document.body ? (document.body.innerText || '') : '';
                 if (bodyTxt.indexOf('系統維護中') !== -1) {
                     return { maintenance: true };
+                }
+                if (bodyTxt.indexOf('憑證簽章中') !== -1) {
+                    return { maintenance: false, signing: true };
                 }
                 var ret = { maintenance: false, relogin: '' };
                 var msgBtn = document.getElementById('msgDialog_okBtn');
@@ -461,6 +484,8 @@ def autoLogin(user_ID, current_login_type="券商網路下單憑證"):
 
             if status.get("maintenance"):
                 raise state.SystemMaintenanceError("System Maintenance")
+            if status.get("signing"):
+                continue
             if status.get("relogin") == "msg":
                 state.log_msg("登入期間偵測到系統對話框 (機器人驗證)，嘗試關閉...")
                 if status.get("reclicked"):
@@ -473,6 +498,3 @@ def autoLogin(user_ID, current_login_type="券商網路下單憑證"):
             raise
         except Exception:
             pass
-
-        # 4. 登入等待期間若出現同意條款或系統彈窗也即時清掉（單次 JS，無彈窗時 <2ms）
-        _cleanup_post_login_popups(max_rounds=1)
