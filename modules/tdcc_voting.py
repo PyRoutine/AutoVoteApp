@@ -19,14 +19,32 @@ function isVisible(el) {
     return r.width > 0 && r.height > 0;
 }
 
+function isClickable(el) {
+    if (!isVisible(el)) return false;
+    var r = el.getBoundingClientRect();
+    if (r.top >= 0 && r.left >= 0 && r.bottom <= window.innerHeight && r.right <= window.innerWidth) {
+        var topEl = document.elementFromPoint(r.left + r.width / 2, r.top + r.height / 2);
+        if (topEl && topEl !== el && !el.contains(topEl) && !topEl.contains(el)) {
+            return false;
+        }
+    }
+    return true;
+}
+
 function findVisibleByText(tags, keyword) {
     var nodes = document.querySelectorAll(tags);
     for (var i = 0; i < nodes.length; i++) {
-        if (isVisible(nodes[i]) && (nodes[i].textContent || '').indexOf(keyword) !== -1) {
+        if (isClickable(nodes[i]) && (nodes[i].textContent || '').indexOf(keyword) !== -1) {
             return nodes[i];
         }
     }
     return null;
+}
+
+// 0. 若畫面正在「憑證簽章中」，絕不穿透遮罩重複點擊底層按鈕
+var bodyText = document.body ? (document.body.innerText || '') : '';
+if (bodyText.indexOf('憑證簽章中') !== -1) {
+    return { action: 'signing' };
 }
 
 // 1. 處理機器人驗證與系統提示框 ($.modal.close)
@@ -47,7 +65,6 @@ if (isVisible(ignoreBtn)) {
 }
 
 // 3. 處理「選擇權未行使」等特殊頁面
-var bodyText = document.body ? (document.body.innerText || '') : '';
 if (bodyText.indexOf('選擇權') !== -1 && bodyText.indexOf('未行使') !== -1) {
     var codeBtns = document.querySelectorAll("button[onclick*='Next'], button[onclick*='goNext'], a[onclick*='Next']");
     for (var i = 0; i < codeBtns.length; i++) {
@@ -72,7 +89,7 @@ if (isVisible(msgBtn)) {
 
 // 5. 處理完成按鈕 (doProcess) -> 最後一步
 var finishBtn = document.querySelector('button[onclick="doProcess();"]');
-if (isVisible(finishBtn)) {
+if (isClickable(finishBtn)) {
     finishBtn.click();
     return { action: 'finish', hasHiddenRobot: hasHiddenRobot };
 }
@@ -173,6 +190,7 @@ def voting():
     state.log_msg("進入投票頁面，開始偵測按鈕與流程...")
     logged_hidden_robot = False
     logged_vote_action = False
+    logged_signing = False
 
     while time.time() - start_time < max_vote_time:
         try:
@@ -187,6 +205,16 @@ def voting():
                 state.abstain_list,
             ) or {}
 
+            action = res.get("action", "idle")
+            if action == "signing":
+                if not logged_signing:
+                    state.log_msg("偵測到『憑證簽章中』，靜待簽章完成...")
+                    logged_signing = True
+                time.sleep(0.3)
+                continue
+            else:
+                logged_signing = False
+
             if res.get("hasHiddenRobot") and not logged_hidden_robot:
                 state.log_msg("發現機器人驗證按鈕")
                 logged_hidden_robot = True
@@ -197,7 +225,6 @@ def voting():
             if res.get("clickedManual"):
                 state.log_msg("已依據關鍵字清單執行手動投票。")
 
-            action = res.get("action", "idle")
             if action == "finish":
                 state.log_msg("偵測到『完成投票』按鈕，點擊送出！")
                 return True
@@ -219,6 +246,7 @@ def voting():
                 state.log_msg("偵測到系統訊息對話框，嘗試點擊確認...")
             elif action == "confirm":
                 state.log_msg("準備點擊『確認投票結果』...")
+                time.sleep(max(0.5, min(1.0, base_wait * 3)))
             elif action == "next":
                 state.log_msg("準備點擊『下一步』...")
                 time.sleep(min(0.2, base_wait * 1.5))
