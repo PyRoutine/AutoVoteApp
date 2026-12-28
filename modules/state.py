@@ -150,8 +150,18 @@ def log_msg(msg):
     now = datetime.datetime.now()
     timestamp = now.strftime("%H:%M:%S.") + f"{now.microsecond // 1000:03d}"
     log_line = f"[{timestamp}] {msg}"
-    print(log_line)
     execution_logs.append(log_line)
+    try:
+        print(log_line)
+    except UnicodeEncodeError:
+        enc = getattr(sys.stdout, "encoding", None) or "ascii"
+        safe_line = log_line.encode(enc, errors="replace").decode(enc, errors="replace")
+        try:
+            print(safe_line)
+        except Exception:
+            pass
+    except Exception:
+        pass
 
 
 def clean_filename(text):

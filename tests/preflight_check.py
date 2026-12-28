@@ -144,6 +144,12 @@ class PreflightTests(unittest.TestCase):
                 state.update_channel = state.CHANNEL_STABLE
                 storage.load_config_from_disk()
                 self.assertEqual(state.update_channel, state.CHANNEL_BETA)
+
+            # 模擬英文 Windows (cp1252) 終端機，確認 log_msg 印中文不拋出 UnicodeEncodeError
+            import io
+            cp1252_stream = io.TextIOWrapper(io.BytesIO(), encoding="cp1252", errors="strict")
+            with mock.patch.object(sys, "stdout", cp1252_stream):
+                state.log_msg("設定已儲存（cp1252 測試）。")
         finally:
             state.CONFIG_DIR = orig_dir
             state.update_channel = orig_channel
