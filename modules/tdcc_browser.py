@@ -465,6 +465,24 @@ def autoLogin(user_ID, current_login_type="券商網路下單憑證"):
                     return { maintenance: false, signing: true };
                 }
                 var ret = { maintenance: false, relogin: '' };
+                // 重複登入或前次未正常登出提示框 (comfirmDialog_okBtn) -> 點擊確認直接接管登入，不再重按 loginBtn
+                var confirmOk = document.getElementById('comfirmDialog_okBtn');
+                if (isVisible(confirmOk)) {
+                    confirmOk.click();
+                    ret.relogin = 'dup_login';
+                    return ret;
+                }
+                if (bodyTxt.indexOf('重複登入') !== -1 || bodyTxt.indexOf('未能正常登出') !== -1) {
+                    var btns = document.querySelectorAll('button, a');
+                    for (var i = 0; i < btns.length; i++) {
+                        var t = (btns[i].textContent || '').trim();
+                        if ((t === '確認' || t === '確定') && isVisible(btns[i])) {
+                            btns[i].click();
+                            ret.relogin = 'dup_login';
+                            return ret;
+                        }
+                    }
+                }
                 var msgBtn = document.getElementById('msgDialog_okBtn');
                 if (isVisible(msgBtn)) {
                     msgBtn.click();
@@ -486,7 +504,10 @@ def autoLogin(user_ID, current_login_type="券商網路下單憑證"):
                 raise state.SystemMaintenanceError("System Maintenance")
             if status.get("signing"):
                 continue
-            if status.get("relogin") == "msg":
+            if status.get("relogin") == "dup_login":
+                state.log_msg("偵測到重複登入提示，已自動點擊『確認』接管連線...")
+                time.sleep(0.3)
+            elif status.get("relogin") == "msg":
                 state.log_msg("登入期間偵測到系統對話框 (機器人驗證)，嘗試關閉...")
                 if status.get("reclicked"):
                     state.log_msg("已重新點擊登入按鈕")
