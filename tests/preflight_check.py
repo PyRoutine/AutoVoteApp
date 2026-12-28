@@ -184,7 +184,7 @@ class PreflightTests(unittest.TestCase):
         )
         tracked = [line.strip() for line in proc.stdout.splitlines() if line.strip()]
         forbidden_exact = {"build_release.py", "__version__.py", "E-Gift領取清單.txt"}
-        forbidden_prefixes = ("private/", "Log/", "screenshots/", "dist/", "build/")
+        forbidden_prefixes = ("private/", "Log/", "screenshots/", "dist/", "build/", "releases/")
 
         for rel in tracked:
             self.assertNotIn(rel, forbidden_exact, f"敏感／本地檔不應納入 Git：{rel}")
