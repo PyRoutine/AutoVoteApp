@@ -40,7 +40,10 @@ from modules.tdcc_browser import (
     close_tdcc_upload_tab_and_back, pass_active_form, autoLogin,
 )
 from modules.tdcc_voting import voting, autovote
-from modules.tdcc_screenshot import screenshot, auto_screenshot, scan_egifts_and_save, flush_screenshot_saves
+from modules.tdcc_screenshot import (
+    screenshot, auto_screenshot, batch_auto_screenshot,
+    scan_egifts_and_save, flush_screenshot_saves,
+)
 from modules.tdcc_revoke import process_single_revoke, auto_revoke
 from modules.storage import (
     load_config_from_disk, save_config_to_disk,
@@ -851,17 +854,20 @@ class App(tk.Tk):
                     pending_dict = state.voteinfolist.get(user_id, {})
                     if pending_dict:
                         log_msg(f"發現上次遺留的截圖任務，共 {len(pending_dict)} 張，優先處理重試...")
-                        for stock_id in list(pending_dict.keys()):
+
+                        def _on_pending_done(stock_id, ret_code):
+                            nonlocal total_items
                             total_items += 1
-                            if auto_screenshot(user_id, stock_id) == 0:
-                                del state.voteinfolist[user_id][stock_id]
-                                write_voteinfolist(state.voteinfolist, user_id=user_id)
+                            if ret_code == 0:
+                                state.voteinfolist[user_id].pop(stock_id, None)
                             else:
-                                state.voteinfolist[user_id][stock_id] += 1
+                                state.voteinfolist[user_id][stock_id] = state.voteinfolist[user_id].get(stock_id, 0) + 1
                                 if state.voteinfolist[user_id][stock_id] > 1:
                                     log_msg(f"[{stock_id}] 截圖已重試失敗，放棄後續重試，避免鬼打牆。")
-                                    del state.voteinfolist[user_id][stock_id]
-                                write_voteinfolist(state.voteinfolist, user_id=user_id)
+                                    state.voteinfolist[user_id].pop(stock_id, None)
+                            write_voteinfolist(state.voteinfolist, user_id=user_id)
+
+                        batch_auto_screenshot(user_id, list(pending_dict.keys()), on_item_done=_on_pending_done)
 
                     if autovote(user_id) != 0:
                         log_msg(f"{user_id} 投票過程有點小問題")
@@ -871,14 +877,17 @@ class App(tk.Tk):
 
                     if new_items:
                         log_msg(f"開始進行新投票的截圖，共 {len(new_items)} 張...")
-                        for stock_id in list(new_items.keys()):
+
+                        def _on_new_done(stock_id, ret_code):
+                            nonlocal total_items
                             total_items += 1
-                            if auto_screenshot(user_id, stock_id) == 0:
-                                del state.voteinfolist[user_id][stock_id]
-                                write_voteinfolist(state.voteinfolist, user_id=user_id)
+                            if ret_code == 0:
+                                state.voteinfolist[user_id].pop(stock_id, None)
                             else:
-                                state.voteinfolist[user_id][stock_id] += 1
-                                write_voteinfolist(state.voteinfolist, user_id=user_id)
+                                state.voteinfolist[user_id][stock_id] = state.voteinfolist[user_id].get(stock_id, 0) + 1
+                            write_voteinfolist(state.voteinfolist, user_id=user_id)
+
+                        batch_auto_screenshot(user_id, list(new_items.keys()), on_item_done=_on_new_done)
                     elif not pending_dict:
                         log_msg("沒有需要截圖的項目。")
 
@@ -963,9 +972,11 @@ class App(tk.Tk):
                         state.driver = None
                         continue
 
-                    for stock_id in stock_list:
+                    def _on_mode2_done(stock_id, ret_code):
+                        nonlocal total_items
                         total_items += 1
-                        auto_screenshot(target_id, stock_id)
+
+                    batch_auto_screenshot(target_id, stock_list, on_item_done=_on_mode2_done)
 
                     logout()
                 except Exception as e:

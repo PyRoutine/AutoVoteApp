@@ -35,6 +35,7 @@ session_egift_count = 0  # 用來紀錄這次任務遇到幾個 E-Gift
 # 速率分離與視窗記憶
 vote_speed = 2.0
 shot_speed = 0.5
+enable_cdp_block = True
 main_window_geom = ""
 disc_window_geom = ""
 pane_sash_pos = 0

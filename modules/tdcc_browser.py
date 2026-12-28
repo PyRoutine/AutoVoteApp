@@ -3,6 +3,34 @@ import subprocess
 import ctypes
 from modules import state
 
+# 僅封鎖非必要第三方追蹤/廣告與影音資源，確保 TDCC 版面與本機憑證元件通訊不受影響
+_CDP_BLOCKED_URLS = (
+    "*://*.google-analytics.com/*",
+    "*://*.googletagmanager.com/*",
+    "*://*.doubleclick.net/*",
+    "*://*.googlesyndication.com/*",
+    "*://*.googleadservices.com/*",
+    "*://*.facebook.net/*",
+    "*://*.facebook.com/tr*",
+    "*://*.hotjar.com/*",
+    "*://*.clarity.ms/*",
+    "*.mp4",
+    "*.webm",
+    "*.mp3",
+    "*.wav",
+    "*.avi",
+    "*.mov",
+)
+
+
+def _enable_cdp_resource_blocking(drv):
+    """透過 CDP 阻擋非必要靜態資源（第三方追蹤/廣告/影音），減少網路負載且不影響截圖與憑證通訊。"""
+    try:
+        drv.execute_cdp_cmd("Network.enable", {})
+        drv.execute_cdp_cmd("Network.setBlockedURLs", {"urls": list(_CDP_BLOCKED_URLS)})
+    except Exception:
+        pass
+
 
 def force_quit_driver(driver_instance=None):
     creation_flags = getattr(subprocess, 'CREATE_NO_WINDOW', 0)
@@ -64,6 +92,9 @@ def get_driver():
             })
         except Exception:
             pass
+
+        if getattr(state, "enable_cdp_block", True):
+            _enable_cdp_resource_blocking(drv)
 
         return drv
     except Exception as e:
