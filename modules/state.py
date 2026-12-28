@@ -5,7 +5,37 @@ import datetime
 import threading
 from modules.security import get_app_data_path
 
+EDITION_FULL = "full"
+EDITION_LITE = "lite"
+
 VERSION_INFO_URL = "https://raw.githubusercontent.com/PyRoutine/AutoVoteApp/refs/heads/main/version.json"
+LITE_VERSION_INFO_URL = "https://raw.githubusercontent.com/PyRoutine/AutoVoteApp/refs/heads/main/version_lite.json"
+
+EDITION_CONFIG = {
+    EDITION_FULL: {
+        "title": "股東e票通 - 輕鬆投自動化助手",
+        "subtitle": "本地端硬體金鑰加密 / 自動投票、補圖與憑證存檔",
+        "welcome_desc": "本程式為輔助投票+截圖小幫手，資料皆留存於電腦內，請放心使用",
+        "version_info_url": VERSION_INFO_URL,
+        "exe_prefix": "AutoVote",
+        "version_json": "version.json",
+    },
+    EDITION_LITE: {
+        "title": "股東e票通 - 補圖與 E-Gift 小幫手",
+        "subtitle": "本地端硬體金鑰加密 / 單筆補圖、E-Gift 掃描與憑證存檔",
+        "welcome_desc": "本程式為補圖與 E-Gift 掃描小幫手，資料皆留存於電腦內，請放心使用",
+        "version_info_url": LITE_VERSION_INFO_URL,
+        "exe_prefix": "AutoVoteLite",
+        "version_json": "version_lite.json",
+    },
+}
+
+app_edition = EDITION_FULL
+
+
+def get_edition_config(edition=None):
+    key = edition or app_edition
+    return EDITION_CONFIG.get(key, EDITION_CONFIG[EDITION_FULL])
 
 UI_GEOM_VERSION = 3
 DEFAULT_SASH_RATIO = 0.51

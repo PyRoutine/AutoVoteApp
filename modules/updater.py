@@ -16,7 +16,7 @@ from modules.ui_widgets import (
 
 def check_for_updates(app, current_version, version_info_url=None, auto=False, on_ignore_save=None):
     # 啟動背景執行緒來檢查網路，避免卡死主視窗 UI
-    url = version_info_url or state.VERSION_INFO_URL
+    url = version_info_url or state.get_edition_config().get("version_info_url", state.VERSION_INFO_URL)
     threading.Thread(
         target=_check_for_updates_thread,
         args=(app, current_version, url, auto, on_ignore_save),

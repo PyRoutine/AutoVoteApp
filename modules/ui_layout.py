@@ -1,5 +1,6 @@
 import tkinter as tk
 from tkinter import ttk
+from modules import state
 from modules.ui_widgets import (
     F_BODY, F_BOLD, F_MONO, F_TITLE, THEME,
     RoundedBox, RoundedPill, ScrollableFrame,
@@ -7,8 +8,18 @@ from modules.ui_widgets import (
 )
 
 
-def build_main_widgets(app, current_version, config_dir, abs_shot_path, last_selected_site, on_check_updates):
-    """建構主視窗頁首、左側五分頁與右側即時日誌面板"""
+def build_main_widgets(
+    app,
+    current_version,
+    config_dir,
+    abs_shot_path,
+    last_selected_site,
+    on_check_updates,
+    edition=state.EDITION_FULL,
+):
+    """建構主視窗頁首、左側分頁與右側即時日誌面板（支援完整版與精簡版）"""
+    is_lite = (edition == state.EDITION_LITE)
+    edition_cfg = state.get_edition_config(edition)
     # ==========================================
     # 🌟 頂部 Header Bar
     # ==========================================
@@ -40,7 +51,7 @@ def build_main_widgets(app, current_version, config_dir, abs_shot_path, last_sel
 
     tk.Label(
         title_row,
-        text="股東e票通 - 輕鬆投自動化助手",
+        text=edition_cfg["title"],
         font=F_TITLE,
         bg=THEME["header_bg"],
         fg=THEME["text"],
@@ -61,7 +72,7 @@ def build_main_widgets(app, current_version, config_dir, abs_shot_path, last_sel
 
     tk.Label(
         title_stack,
-        text="本地端硬體金鑰加密 / 自動投票、補圖與憑證存檔",
+        text=edition_cfg["subtitle"],
         font=F_BODY,
         bg=THEME["header_bg"],
         fg=THEME["text_muted"],
@@ -148,13 +159,21 @@ def build_main_widgets(app, current_version, config_dir, abs_shot_path, last_sel
     tab_content_host = tk.Frame(left_frame, bg=THEME["bg"])
     tab_content_host.pack(fill="both", expand=True)
 
-    tab_specs = [
-        ("auto", "自動任務"),
-        ("revoke", "撤銷與 E-Gift"),
-        ("settings", "設定"),
-        ("info", "系統資訊"),
-        ("sites", "網址管理"),
-    ]
+    if is_lite:
+        tab_specs = [
+            ("lite_main", "補圖與 E-Gift"),
+            ("settings", "設定"),
+            ("info", "系統資訊"),
+            ("sites", "網址管理"),
+        ]
+    else:
+        tab_specs = [
+            ("auto", "自動任務"),
+            ("revoke", "撤銷與 E-Gift"),
+            ("settings", "設定"),
+            ("info", "系統資訊"),
+            ("sites", "網址管理"),
+        ]
     app._tab_pages = {}
     app._tab_pills = {}
     app._tab_labels = {}
@@ -214,8 +233,8 @@ def build_main_widgets(app, current_version, config_dir, abs_shot_path, last_sel
         app._tab_pills[key] = pill
         app._tab_labels[key] = lbl
 
-    tab1 = app._tab_pages["auto"].inner
-    tab2 = app._tab_pages["revoke"].inner
+    tab1 = app._tab_pages["lite_main"].inner if is_lite else app._tab_pages["auto"].inner
+    tab2 = None if is_lite else app._tab_pages["revoke"].inner
     tab3 = app._tab_pages["settings"].inner
     tab4 = app._tab_pages["info"].inner
     tab5 = app._tab_pages["sites"].inner
@@ -293,39 +312,48 @@ def build_main_widgets(app, current_version, config_dir, abs_shot_path, last_sel
     app.log_text.tag_configure("stderr", foreground="#DC2626")
 
     # ==========================================
-    # === Tab 1: 自動任務 ===
+    # === Tab 1: 自動任務（完整版） / 補圖與 E-Gift（精簡版） ===
     # ==========================================
     app.check_vars_auto = {}
     app.check_vars_single = {}
     app.check_vars_revoke = {}
+    app.auto_scroll_frame = None
+    app.single_scroll_frame = None
+    app.revoke_scroll_frame = None
 
-    card_auto, auto_badge = create_card(
-        tab1,
-        "自動化小幫手",
-        subtitle="勾選要處理的帳號，程式會自動完成投票與截圖存檔。",
-        accent=THEME["primary"],
-        right_text="已選 0 / 0 位",
-        pady=(0, 7),
-        pad_y_inner=8,
+    if not is_lite:
+        card_auto, auto_badge = create_card(
+            tab1,
+            "自動化小幫手",
+            subtitle="勾選要處理的帳號，程式會自動完成投票與截圖存檔。",
+            accent=THEME["primary"],
+            right_text="已選 0 / 0 位",
+            pady=(0, 7),
+            pad_y_inner=8,
+        )
+        list_container1 = tk.Frame(card_auto, bg=THEME["card_bg"])
+        list_container1.pack(fill="x", pady=(0, 8))
+        app.auto_scroll_frame = app.build_user_checklist(list_container1, app.check_vars_auto, count_label=auto_badge)
+
+        create_modern_button(
+            card_auto,
+            "啟動自動投票與截圖",
+            app.start_mode_1,
+            variant="primary",
+            pady=6,
+            font=F_BOLD,
+        ).pack(fill="x")
+
+    single_subtitle = (
+        "勾選補圖帳號並輸入股票代號（支援直接貼上 Excel 欄位或逗號區隔；下方 E-Gift 掃描亦共用此帳號勾選）。"
+        if is_lite
+        else "勾選補圖帳號並輸入股票代號（支援直接貼上 Excel 欄位或逗號區隔）。"
     )
-    list_container1 = tk.Frame(card_auto, bg=THEME["card_bg"])
-    list_container1.pack(fill="x", pady=(0, 8))
-    app.auto_scroll_frame = app.build_user_checklist(list_container1, app.check_vars_auto, count_label=auto_badge)
-
-    create_modern_button(
-        card_auto,
-        "啟動自動投票與截圖",
-        app.start_mode_1,
-        variant="primary",
-        pady=6,
-        font=F_BOLD,
-    ).pack(fill="x")
-
     card_single, single_badge = create_card(
         tab1,
         "單筆補圖工具",
-        subtitle="勾選補圖帳號並輸入股票代號（支援直接貼上 Excel 欄位或逗號區隔）。",
-        accent=THEME["dark"],
+        subtitle=single_subtitle,
+        accent=THEME["primary"] if is_lite else THEME["dark"],
         right_text="已選 0 / 0 位",
         pady=(0, 7),
         pad_y_inner=8,
@@ -362,10 +390,28 @@ def build_main_widgets(app, current_version, config_dir, abs_shot_path, last_sel
         card_single,
         "執行單筆補圖",
         app.start_mode_2,
-        variant="dark",
+        variant="primary" if is_lite else "dark",
         pady=6,
         font=F_BOLD,
     ).pack(fill="x")
+
+    if is_lite:
+        card_egift_lite, _ = create_card(
+            tab1,
+            "E-Gift 全面掃描工具",
+            subtitle="掃描上方勾選帳號的 E-Gift 資格清單，並合併產出 E-Gift領取清單.txt。",
+            accent=THEME["success"],
+            pady=(0, 7),
+            pad_y_inner=8,
+        )
+        create_modern_button(
+            card_egift_lite,
+            "執行 E-Gift 掃描",
+            app.start_egift_scan,
+            variant="success",
+            pady=6,
+            font=F_BOLD,
+        ).pack(fill="x")
 
     card_post, _ = create_card(
         tab1,
@@ -405,62 +451,63 @@ def build_main_widgets(app, current_version, config_dir, abs_shot_path, last_sel
     app.site_combo.pack(side="left", fill="x", expand=True)
 
     # ==========================================
-    # === Tab 2: 撤銷與 E-Gift ===
+    # === Tab 2: 撤銷與 E-Gift（僅完整版） ===
     # ==========================================
-    card_revoke, revoke_badge = create_card(
-        tab2,
-        "撤銷投票小幫手",
-        subtitle="勾選要撤銷的帳號（下方 E-Gift 掃描亦共用此帳號勾選）。",
-        accent=THEME["danger"],
-        right_text="已選 0 / 0 位",
-    )
-    list_container3 = tk.Frame(card_revoke, bg=THEME["card_bg"])
-    list_container3.pack(fill="x", pady=(0, 8))
-    app.revoke_scroll_frame = app.build_user_checklist(list_container3, app.check_vars_revoke, count_label=revoke_badge)
+    if not is_lite:
+        card_revoke, revoke_badge = create_card(
+            tab2,
+            "撤銷投票小幫手",
+            subtitle="勾選要撤銷的帳號（下方 E-Gift 掃描亦共用此帳號勾選）。",
+            accent=THEME["danger"],
+            right_text="已選 0 / 0 位",
+        )
+        list_container3 = tk.Frame(card_revoke, bg=THEME["card_bg"])
+        list_container3.pack(fill="x", pady=(0, 8))
+        app.revoke_scroll_frame = app.build_user_checklist(list_container3, app.check_vars_revoke, count_label=revoke_badge)
 
-    mode_row = tk.Frame(card_revoke, bg=THEME["card_bg"])
-    mode_row.pack(fill="x", pady=(0, 8))
-    tk.Label(mode_row, text="撤銷模式：", font=F_BOLD, bg=THEME["card_bg"], fg=THEME["text_sec"]).pack(side="left", padx=(0, 10))
-    ttk.Radiobutton(mode_row, text="指定代號", variable=app.revoke_mode_var, value="specific", style="Modern.TRadiobutton").pack(side="left", padx=(0, 16))
-    ttk.Radiobutton(mode_row, text="全部撤銷", variable=app.revoke_mode_var, value="all", style="Modern.TRadiobutton").pack(side="left")
+        mode_row = tk.Frame(card_revoke, bg=THEME["card_bg"])
+        mode_row.pack(fill="x", pady=(0, 8))
+        tk.Label(mode_row, text="撤銷模式：", font=F_BOLD, bg=THEME["card_bg"], fg=THEME["text_sec"]).pack(side="left", padx=(0, 10))
+        ttk.Radiobutton(mode_row, text="指定代號", variable=app.revoke_mode_var, value="specific", style="Modern.TRadiobutton").pack(side="left", padx=(0, 16))
+        ttk.Radiobutton(mode_row, text="全部撤銷", variable=app.revoke_mode_var, value="all", style="Modern.TRadiobutton").pack(side="left")
 
-    tk.Label(card_revoke, text="指定股票代號（全部撤銷免填）", font=F_BODY, bg=THEME["card_bg"], fg=THEME["text_sec"], anchor="w").pack(fill="x", pady=(0, 4))
-    border_r, r_text_inner, app.revoke_stock_list = create_bordered_text(card_revoke, height=4, width=20)
-    border_r.pack(fill="x", pady=(0, 10))
-    r_scroll = ttk.Scrollbar(r_text_inner, orient="vertical", command=app.revoke_stock_list.yview, style="Modern.Vertical.TScrollbar")
-    app.revoke_stock_list.configure(yscrollcommand=r_scroll.set)
+        tk.Label(card_revoke, text="指定股票代號（全部撤銷免填）", font=F_BODY, bg=THEME["card_bg"], fg=THEME["text_sec"], anchor="w").pack(fill="x", pady=(0, 4))
+        border_r, r_text_inner, app.revoke_stock_list = create_bordered_text(card_revoke, height=4, width=20)
+        border_r.pack(fill="x", pady=(0, 10))
+        r_scroll = ttk.Scrollbar(r_text_inner, orient="vertical", command=app.revoke_stock_list.yview, style="Modern.Vertical.TScrollbar")
+        app.revoke_stock_list.configure(yscrollcommand=r_scroll.set)
 
-    def auto_hide_scrollbar_r(event=None):
-        if float(app.revoke_stock_list.index('end-1c').split('.')[0]) > 4:
-            r_scroll.pack(side="right", fill="y")
-        else:
-            r_scroll.pack_forget()
-    app.revoke_stock_list.bind('<KeyRelease>', auto_hide_scrollbar_r)
+        def auto_hide_scrollbar_r(event=None):
+            if float(app.revoke_stock_list.index('end-1c').split('.')[0]) > 4:
+                r_scroll.pack(side="right", fill="y")
+            else:
+                r_scroll.pack_forget()
+        app.revoke_stock_list.bind('<KeyRelease>', auto_hide_scrollbar_r)
 
-    create_modern_button(
-        card_revoke,
-        "執行撤銷投票",
-        app.start_mode_3,
-        variant="danger",
-        pady=7,
-        font=F_BOLD,
-    ).pack(fill="x")
+        create_modern_button(
+            card_revoke,
+            "執行撤銷投票",
+            app.start_mode_3,
+            variant="danger",
+            pady=7,
+            font=F_BOLD,
+        ).pack(fill="x")
 
-    card_egift, _ = create_card(
-        tab2,
-        "E-Gift 全面掃描工具",
-        subtitle="掃描上方勾選帳號的 E-Gift 資格清單，並合併產出 E-Gift領取清單.txt。",
-        accent=THEME["success"],
-        pady=(0, 4),
-    )
-    create_modern_button(
-        card_egift,
-        "執行 E-Gift 掃描",
-        app.start_egift_scan,
-        variant="success",
-        pady=7,
-        font=F_BOLD,
-    ).pack(fill="x")
+        card_egift, _ = create_card(
+            tab2,
+            "E-Gift 全面掃描工具",
+            subtitle="掃描上方勾選帳號的 E-Gift 資格清單，並合併產出 E-Gift領取清單.txt。",
+            accent=THEME["success"],
+            pady=(0, 4),
+        )
+        create_modern_button(
+            card_egift,
+            "執行 E-Gift 掃描",
+            app.start_egift_scan,
+            variant="success",
+            pady=7,
+            font=F_BOLD,
+        ).pack(fill="x")
 
     # ==========================================
     # === Tab 3: 設定 ===
@@ -564,7 +611,8 @@ def build_main_widgets(app, current_version, config_dir, abs_shot_path, last_sel
         ttk.Entry(box, textvariable=var, width=5, justify="center", style="Modern.TEntry").pack(side="left", padx=3)
         create_modern_button(box, "+", lambda v=var: app._adj_val(v, 0.1), variant="secondary", padx=7, pady=2, font=F_BOLD, radius=7).pack(side="left")
 
-    _build_stepper(spd_row, "投票速度", app.vote_speed_var)
+    if not is_lite:
+        _build_stepper(spd_row, "投票速度", app.vote_speed_var)
     _build_stepper(spd_row, "截圖速度", app.shot_speed_var)
     tk.Label(spd_row, text="(越小越快)", font=F_BODY, bg=THEME["card_bg"], fg=THEME["text_muted"]).pack(side="left")
 
@@ -584,31 +632,32 @@ def build_main_widgets(app, current_version, config_dir, abs_shot_path, last_sel
     ttk.Radiobutton(r2_wrap, text="程式自訂名稱", variable=app.name_source_mode_var, value=1, style="Modern.TRadiobutton").pack(side="left", padx=(4, 14))
     ttk.Radiobutton(r2_wrap, text="網頁實際戶名", variable=app.name_source_mode_var, value=2, style="Modern.TRadiobutton").pack(side="left")
 
-    draw_box = RoundedBox(
-        card_pref,
-        radius=10,
-        outer_bg=THEME["card_bg"],
-        fill=THEME["subtle_bg"],
-        border=THEME["card_border"],
-        pad_x=9,
-        pad_y=5,
-    )
-    draw_box.pack(fill="x", pady=(4, 0))
-    tk.Checkbutton(
-        draw_box.inner,
-        text="遇到抽獎頁面時，暫停 5 分鐘讓我手動參加抽獎",
-        variable=app.join_draw_var,
-        bg=THEME["subtle_bg"],
-        activebackground=THEME["subtle_bg"],
-        fg=THEME["text"],
-        selectcolor=THEME["card_bg"],
-        font=F_BODY,
-        relief="flat",
-        bd=0,
-        highlightthickness=0,
-        wraplength=420,
-        cursor="hand2",
-    ).pack(anchor="w")
+    if not is_lite:
+        draw_box = RoundedBox(
+            card_pref,
+            radius=10,
+            outer_bg=THEME["card_bg"],
+            fill=THEME["subtle_bg"],
+            border=THEME["card_border"],
+            pad_x=9,
+            pad_y=5,
+        )
+        draw_box.pack(fill="x", pady=(4, 0))
+        tk.Checkbutton(
+            draw_box.inner,
+            text="遇到抽獎頁面時，暫停 5 分鐘讓我手動參加抽獎",
+            variable=app.join_draw_var,
+            bg=THEME["subtle_bg"],
+            activebackground=THEME["subtle_bg"],
+            fg=THEME["text"],
+            selectcolor=THEME["card_bg"],
+            font=F_BODY,
+            relief="flat",
+            bd=0,
+            highlightthickness=0,
+            wraplength=420,
+            cursor="hand2",
+        ).pack(anchor="w")
 
     setting_actions = tk.Frame(tab3, bg=THEME["bg"])
     setting_actions.pack(fill="x", pady=(0, 4))
@@ -689,10 +738,11 @@ def build_main_widgets(app, current_version, config_dir, abs_shot_path, last_sel
     # ==========================================
     # === Tab 5: 網址管理 (含隱藏版 5205 功能) ===
     # ==========================================
+    main_tab_name = "補圖與 E-Gift" if is_lite else "自動任務"
     card_add_site, _ = create_card(
         tab5,
         "新增完成後開啟的網站 (EX：零股寶)",
-        subtitle="設定好網址後，可在「自動任務」頁面的「任務完成後動作」選取開啟。",
+        subtitle=f"設定好網址後，可在「{main_tab_name}」頁面的「任務完成後動作」選取開啟。",
         accent=THEME["primary"],
     )
 
@@ -745,7 +795,7 @@ def build_main_widgets(app, current_version, config_dir, abs_shot_path, last_sel
     tip_box.pack(fill="x")
     tk.Label(
         tip_box.inner,
-        text="提示：設定好的網址可以在「自動任務」分頁底下的「任務完成後動作」區塊中挑選開啟。",
+        text=f"提示：設定好的網址可以在「{main_tab_name}」分頁底下的「任務完成後動作」區塊中挑選開啟。",
         font=F_BODY,
         bg=THEME["primary_soft"],
         fg=THEME["primary"],
@@ -755,7 +805,7 @@ def build_main_widgets(app, current_version, config_dir, abs_shot_path, last_sel
     ).pack(fill="x")
 
     # === 初始化排版 ===
-    select_tab("auto")
+    select_tab("lite_main" if is_lite else "auto")
     app.update_site_list()
     app.refresh_user_lists()
     app.after(20, app._restore_sash_pos)

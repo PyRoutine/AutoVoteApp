@@ -67,22 +67,30 @@ _active_app = None
 
 def check_for_updates(auto=False):
     target_app = _active_app
+    version_url = (
+        target_app.edition_cfg["version_info_url"]
+        if target_app is not None and hasattr(target_app, "edition_cfg")
+        else state.get_edition_config()["version_info_url"]
+    )
     updater.check_for_updates(
         target_app,
         CURRENT_VERSION,
-        version_info_url=state.VERSION_INFO_URL,
+        version_info_url=version_url,
         auto=auto,
         on_ignore_save=(target_app.save_config if target_app is not None else None),
     )
 
 
 class App(tk.Tk):
-    def __init__(self):
+    def __init__(self, edition=state.EDITION_FULL):
         global _active_app
         super().__init__()
         _active_app = self
+        self.edition = edition
+        state.app_edition = edition
+        self.edition_cfg = state.get_edition_config(edition)
         self.withdraw()
-        self.title("股東e票通 - 輕鬆投自動化助手")
+        self.title(self.edition_cfg["title"])
 
         # 預先載入設定，以取得儲存的視窗大小
         self.load_config()
@@ -137,8 +145,8 @@ class App(tk.Tk):
         self._stdout_redirector.start_polling()
         self._stderr_redirector.start_polling()
 
-        log_msg("=== 歡迎使用 股東e票通 - 輕鬆投自動化助手 ===")
-        log_msg("本程式為輔助投票+截圖小幫手，資料皆留存於電腦內，請放心使用")
+        log_msg(f"=== 歡迎使用 {self.edition_cfg['title']} ===")
+        log_msg(self.edition_cfg["welcome_desc"])
         log_msg("小提示: 第一次使用請先到 [設定] 頁面輸入帳號喔！")
 
         self.deiconify()
@@ -320,22 +328,17 @@ class App(tk.Tk):
         return scrollable_frame
 
     def refresh_user_lists(self):
-        for w in self.auto_scroll_frame.winfo_children():
-            w.destroy()
-        for w in self.single_scroll_frame.winfo_children():
-            w.destroy()
-        for w in self.revoke_scroll_frame.winfo_children():
-            w.destroy()
-
-        self.check_vars_auto.clear()
-        self.check_vars_single.clear()
-        self.check_vars_revoke.clear()
-
-        frames = (
-            (self.auto_scroll_frame, self.check_vars_auto),
-            (self.single_scroll_frame, self.check_vars_single),
-            (self.revoke_scroll_frame, self.check_vars_revoke),
+        all_candidates = (
+            (getattr(self, "auto_scroll_frame", None), self.check_vars_auto),
+            (getattr(self, "single_scroll_frame", None), self.check_vars_single),
+            (getattr(self, "revoke_scroll_frame", None), self.check_vars_revoke),
         )
+        frames = [(frame, var_dict) for frame, var_dict in all_candidates if frame is not None]
+
+        for frame, var_dict in frames:
+            for w in frame.winfo_children():
+                w.destroy()
+            var_dict.clear()
 
         accounts = state.user_accounts
         if not accounts:
@@ -538,6 +541,7 @@ class App(tk.Tk):
             abs_shot_path=os.path.abspath(state.base_path),
             last_selected_site=state.last_selected_site,
             on_check_updates=lambda: check_for_updates(auto=False),
+            edition=self.edition,
         )
 
     # ================= 網址管理與後續動作 =================
@@ -733,7 +737,8 @@ class App(tk.Tk):
         self.update()
         self.attributes('-topmost', False)
         if state.session_egift_count > 0:
-            msg += f"\n\n🎁 提醒：本次任務共發現 {state.session_egift_count} 筆符合 E-Gift 資格的公司！\n👉 請記得前往「撤銷與 E-Gift」分頁手動更新清單喔！"
+            egift_tab_name = "補圖與 E-Gift" if self.edition == state.EDITION_LITE else "撤銷與 E-Gift"
+            msg += f"\n\n🎁 提醒：本次任務共發現 {state.session_egift_count} 筆符合 E-Gift 資格的公司！\n👉 請記得前往「{egift_tab_name}」分頁手動更新清單喔！"
 
         fail_count = sum(len(res.get('fail_vote', [])) + len(res.get('fail_screenshot', [])) for res in state.session_results.values())
 
@@ -1059,7 +1064,8 @@ class App(tk.Tk):
 
     def start_egift_scan(self):
         self.save_config()
-        target_accounts = [acc for acc in state.user_accounts if self.check_vars_revoke.get(acc['id'], tk.BooleanVar()).get()]
+        source_vars = self.check_vars_single if self.edition == state.EDITION_LITE else self.check_vars_revoke
+        target_accounts = [acc for acc in state.user_accounts if source_vars.get(acc['id'], tk.BooleanVar()).get()]
         if not target_accounts:
             return messagebox.showwarning("提示", "請勾選至少一個帳號！")
 
@@ -1135,5 +1141,6 @@ class App(tk.Tk):
 
 
 if __name__ == "__main__":
-    app = App()
+    edition = state.EDITION_LITE if "--lite" in sys.argv[1:] else state.EDITION_FULL
+    app = App(edition=edition)
     app.mainloop()

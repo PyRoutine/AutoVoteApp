@@ -22,12 +22,23 @@
 * **絕無**任何將您的個人資料、憑證、密碼上傳至任何外部伺服器的行為。
 * 所有操作皆等同於模擬真人透過瀏覽器操作，請使用者自行確保已取得代操作名單之合法授權，一切法律責任由使用者自行承擔。
 
+## 📦 雙版本說明
+
+本專案採單一程式碼庫維護，於同一個 GitHub Release 提供兩個版本（共用同一套加密設定檔與帳號清單）：
+
+| 版本 | 視窗標題 | 執行檔名稱 | 更新設定檔 | 包含功能 |
+| :--- | :--- | :--- | :--- | :--- |
+| **完整版** | 股東e票通 - 輕鬆投自動化助手 | `AutoVote_vX.X.exe` | `version.json` | 自動投票、撤銷投票、單筆補圖、E-Gift 掃描、設定、系統資訊、網址管理 |
+| **精簡版** | 股東e票通 - 補圖與 E-Gift 小幫手 | `AutoVoteLite_vX.X.exe` | `version_lite.json` | 單筆補圖、E-Gift 掃描、設定、系統資訊、網址管理（不含自動投票與撤銷） |
+
 ## 📥 如何使用 (一般使用者)
 
 1. 請前往專案的 [Releases](../../releases/latest) 頁面。
-2. 下載最新版本的 `AutoVote_vX.X.exe` 執行檔。
+2. 依需求下載最新版本的執行檔：
+   - 需要完整功能（含自動投票與撤銷）：下載 `AutoVote_vX.X.exe`
+   - 僅需補圖與 E-Gift 掃描：下載 `AutoVoteLite_vX.X.exe`
 3. 雙擊打開程式，首次使用請先至 **[設定]** 分頁輸入你的身分證字號，並選擇你要用的憑證登入方式（亦可使用 Excel 匯入），點擊「儲存設定」。
-4. 切換回 **[自動任務]** 分頁，勾選要執行的帳號，點擊「啟動程式」即可放開雙手，讓工具替你代勞！☕
+4. 切換回主任務分頁（完整版為 **[自動任務]**、精簡版為 **[補圖與 E-Gift]**），勾選要執行的帳號即可開始作業！☕
 
 ## 🛠️ 開發與建置環境 (開發者)
 
@@ -50,7 +61,11 @@ requests
 
 **打包指令參考：**
 ```bash
-pyinstaller --noconsole --onefile --name=AutoVote --icon=icon.ico AutoVote.py
+# 完整版
+pyinstaller --noconsole --onefile --name=AutoVote --icon=assets/icon.ico AutoVote.py
+
+# 精簡版
+pyinstaller --noconsole --onefile --name=AutoVoteLite --icon=assets/icon.ico AutoVoteLite.py
 ```
 
 ---
