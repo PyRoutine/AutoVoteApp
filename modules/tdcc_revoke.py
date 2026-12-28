@@ -1,11 +1,38 @@
 import time
 import ctypes
+import threading
+from ctypes import wintypes
 from modules import state
 from modules.tdcc_browser import pass_active_form
 
 
+def _find_cert_dialog_hwnd():
+    """快速用 Win32 EnumWindows 尋找可見的『請挑選您的憑證』對話框 HWND（無視窗時 <1ms，不觸發 COM）。"""
+    user32 = ctypes.windll.user32
+    found_hwnd = [0]
+
+    @ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
+    def _cb(hwnd, _lp):
+        if user32.IsWindowVisible(hwnd):
+            length = user32.GetWindowTextLengthW(hwnd)
+            if length > 0:
+                buf = ctypes.create_unicode_buffer(length + 1)
+                user32.GetWindowTextW(hwnd, buf, length + 1)
+                title = buf.value.strip()
+                if "憑證" in title and ("挑選" in title or "選擇" in title):
+                    found_hwnd[0] = hwnd
+                    return False
+        return True
+
+    try:
+        user32.EnumWindows(_cb, 0)
+    except Exception:
+        return 0
+    return found_hwnd[0]
+
+
 def _auto_select_cert_dialog(user_id):
-    """使用 Windows UI Automation 偵測『請挑選您的憑證』原生對話框，
+    """使用 Win32 EnumWindows + Windows UI Automation 偵測『請挑選您的憑證』原生對話框，
     自動比對『憑證持有人』欄位中的 user_id，選中該筆憑證並點擊『確定』。
     回傳值：
       'selected'  -> 已自動選取並按下確定
@@ -16,6 +43,10 @@ def _auto_select_cert_dialog(user_id):
         return None
     target_id = str(user_id).strip().upper()
     if not target_id:
+        return None
+
+    hwnd = _find_cert_dialog_hwnd()
+    if not hwnd:
         return None
 
     try:
@@ -29,18 +60,7 @@ def _auto_select_cert_dialog(user_id):
             "{ff48dba4-60ef-4201-aa87-54103eef594e}",
             interface=uia_mod.IUIAutomation,
         )
-        root = uia.GetRootElement()
-        win_cond = uia.CreatePropertyCondition(30003, 50032)  # ControlType == Window
-        wins = root.FindAll(2, win_cond)  # TreeScope_Children = 2
-
-        cert_win = None
-        for i in range(wins.Length):
-            w = wins.GetElement(i)
-            name = (w.CurrentName or "").strip()
-            if "憑證" in name and ("挑選" in name or "選擇" in name):
-                cert_win = w
-                break
-
+        cert_win = uia.ElementFromHandle(hwnd)
         if cert_win is None:
             return None
 
@@ -97,9 +117,9 @@ def _auto_select_cert_dialog(user_id):
                     inv.QueryInterface(uia_mod.IUIAutomationInvokePattern).Invoke()
                     return "selected"
                 except Exception:
-                    hwnd = b.CurrentNativeWindowHandle
-                    if hwnd:
-                        ctypes.windll.user32.SendMessageW(hwnd, 0x00F5, 0, 0)  # BM_CLICK
+                    b_hwnd = b.CurrentNativeWindowHandle
+                    if b_hwnd:
+                        ctypes.windll.user32.SendMessageW(b_hwnd, 0x00F5, 0, 0)  # BM_CLICK
                         return "selected"
         return "not_found"
     except Exception:
@@ -109,6 +129,28 @@ def _auto_select_cert_dialog(user_id):
 def process_single_revoke(user_id=None):
     state.ensure_selenium()
     base_wait = 0.1 * state.vote_speed
+    stop_cert_watcher = threading.Event()
+    cert_watcher_thread = None
+
+    if user_id:
+        def _watch_cert_dialog():
+            last_select = 0.0
+            warned_missing = False
+            while not stop_cert_watcher.is_set():
+                if time.time() - last_select > 2.0 and _find_cert_dialog_hwnd():
+                    res = _auto_select_cert_dialog(user_id)
+                    if res == "selected":
+                        last_select = time.time()
+                        warned_missing = False
+                        state.log_msg("✅ 已自動選擇對應帳號之憑證並點擊『確定』！")
+                    elif res == "not_found" and not warned_missing:
+                        warned_missing = True
+                        state.log_msg("⚠️ 憑證視窗未找到符合目前帳號的憑證，請手動選擇並按確定...")
+                stop_cert_watcher.wait(0.25)
+
+        cert_watcher_thread = threading.Thread(target=_watch_cert_dialog, daemon=True)
+        cert_watcher_thread.start()
+
     try:
         state.log_msg("進入撤銷確認頁面...")
         time.sleep(base_wait)
@@ -118,6 +160,10 @@ def process_single_revoke(user_id=None):
         for step in range(1, 20):
             confirm_clicked = False
             time.sleep(base_wait)
+
+            # 若憑證選擇視窗已出現，交給背景監看執行緒處理，直接進入等待結果階段
+            if user_id and _find_cert_dialog_hwnd():
+                break
 
             # 尋找第一種：一般網頁按鈕
             btns = state.driver.find_elements(
@@ -175,21 +221,8 @@ def process_single_revoke(user_id=None):
         initial_windows = state.driver.window_handles
         logged_windows = set(initial_windows)
         logged_modals = set()
-        last_cert_select_time = 0.0
-        warned_cert_not_found = False
 
         while time.time() - start_wait < timeout_wait:
-            # 0. 自動偵測並選取『請挑選您的憑證』原生 Windows 對話框
-            if user_id and (time.time() - last_cert_select_time > 2.0):
-                cert_res = _auto_select_cert_dialog(user_id)
-                if cert_res == "selected":
-                    last_cert_select_time = time.time()
-                    warned_cert_not_found = False
-                    state.log_msg("✅ 已自動選擇對應帳號之憑證並點擊『確定』！")
-                    time.sleep(0.3)
-                elif cert_res == "not_found" and not warned_cert_not_found:
-                    warned_cert_not_found = True
-                    state.log_msg("⚠️ 憑證視窗未找到符合目前帳號的憑證，請手動選擇並按確定...")
             try:
                 current_windows = state.driver.window_handles
                 for w in current_windows:
@@ -280,6 +313,13 @@ def process_single_revoke(user_id=None):
     except Exception as e:
         state.log_msg(f"撤銷流程發生錯誤: {e}")
         return False
+    finally:
+        stop_cert_watcher.set()
+        if cert_watcher_thread is not None:
+            try:
+                cert_watcher_thread.join(timeout=1.0)
+            except Exception:
+                pass
 
 
 def auto_revoke(user_id, mode, stock_list):
