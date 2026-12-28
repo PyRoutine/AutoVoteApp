@@ -129,13 +129,19 @@ def save_config_to_disk():
     state.log_msg("設定已儲存。")
 
 
-def write_voteinfolist(voteinfolist=None):
+def write_voteinfolist(voteinfolist=None, user_id=None):
     target = state.voteinfolist if voteinfolist is None else voteinfolist
     base = os.path.join(state.CONFIG_DIR, "queue_data")
     if not os.path.exists(base):
         os.makedirs(base)
-    for id, stock_data in target.items():
-        safe_dirname = get_anonymous_dirname(id)
+    if user_id is not None:
+        if user_id not in target:
+            return
+        items = [(user_id, target[user_id])]
+    else:
+        items = target.items()
+    for uid, stock_data in items:
+        safe_dirname = get_anonymous_dirname(uid)
         user_path = os.path.join(base, safe_dirname)
         if not os.path.exists(user_path):
             os.makedirs(user_path)

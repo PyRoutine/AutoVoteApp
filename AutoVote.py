@@ -40,7 +40,7 @@ from modules.tdcc_browser import (
     close_tdcc_upload_tab_and_back, pass_active_form, autoLogin,
 )
 from modules.tdcc_voting import voting, autovote
-from modules.tdcc_screenshot import screenshot, auto_screenshot, scan_egifts_and_save
+from modules.tdcc_screenshot import screenshot, auto_screenshot, scan_egifts_and_save, flush_screenshot_saves
 from modules.tdcc_revoke import process_single_revoke, auto_revoke
 from modules.storage import (
     load_config_from_disk, save_config_to_disk,
@@ -855,13 +855,13 @@ class App(tk.Tk):
                             total_items += 1
                             if auto_screenshot(user_id, stock_id) == 0:
                                 del state.voteinfolist[user_id][stock_id]
-                                write_voteinfolist(state.voteinfolist)
+                                write_voteinfolist(state.voteinfolist, user_id=user_id)
                             else:
                                 state.voteinfolist[user_id][stock_id] += 1
                                 if state.voteinfolist[user_id][stock_id] > 1:
                                     log_msg(f"[{stock_id}] 截圖已重試失敗，放棄後續重試，避免鬼打牆。")
                                     del state.voteinfolist[user_id][stock_id]
-                                write_voteinfolist(state.voteinfolist)
+                                write_voteinfolist(state.voteinfolist, user_id=user_id)
 
                     if autovote(user_id) != 0:
                         log_msg(f"{user_id} 投票過程有點小問題")
@@ -875,10 +875,10 @@ class App(tk.Tk):
                             total_items += 1
                             if auto_screenshot(user_id, stock_id) == 0:
                                 del state.voteinfolist[user_id][stock_id]
-                                write_voteinfolist(state.voteinfolist)
+                                write_voteinfolist(state.voteinfolist, user_id=user_id)
                             else:
                                 state.voteinfolist[user_id][stock_id] += 1
-                                write_voteinfolist(state.voteinfolist)
+                                write_voteinfolist(state.voteinfolist, user_id=user_id)
                     elif not pending_dict:
                         log_msg("沒有需要截圖的項目。")
 
@@ -890,6 +890,7 @@ class App(tk.Tk):
                     state.driver = None
 
         finally:
+            flush_screenshot_saves()
             force_quit_driver(state.driver)
             state.driver = None
 
@@ -972,6 +973,7 @@ class App(tk.Tk):
                     force_quit_driver(state.driver)
                     state.driver = None
         finally:
+            flush_screenshot_saves()
             force_quit_driver(state.driver)
             state.driver = None
 

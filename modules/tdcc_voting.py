@@ -4,6 +4,161 @@ from modules.storage import write_voteinfolist
 from modules.tdcc_browser import pass_active_form
 
 
+_JS_VOTING_STEP = """
+var defaultVote = arguments[0];
+var manualVote = arguments[1];
+var acceptList = arguments[2] || [];
+var oppositeList = arguments[3] || [];
+var abstainList = arguments[4] || [];
+
+function isVisible(el) {
+    if (!el) return false;
+    var s = window.getComputedStyle(el);
+    if (s.display === 'none' || s.visibility === 'hidden' || s.opacity === '0') return false;
+    var r = el.getBoundingClientRect();
+    return r.width > 0 && r.height > 0;
+}
+
+function findVisibleByText(tags, keyword) {
+    var nodes = document.querySelectorAll(tags);
+    for (var i = 0; i < nodes.length; i++) {
+        if (isVisible(nodes[i]) && (nodes[i].textContent || '').indexOf(keyword) !== -1) {
+            return nodes[i];
+        }
+    }
+    return null;
+}
+
+// 1. 處理機器人驗證與系統提示框 ($.modal.close)
+var robotClose = document.querySelector('button[onclick="$.modal.close();return false;"]');
+if (robotClose) {
+    if (isVisible(robotClose)) {
+        robotClose.click();
+        return { action: 'robot_close' };
+    }
+}
+var hasHiddenRobot = !!robotClose;
+
+// 2. 處理「略過」按鈕
+var ignoreBtn = document.querySelector('button[onclick*="ignoreVote"]');
+if (isVisible(ignoreBtn)) {
+    ignoreBtn.click();
+    return { action: 'ignore_vote', hasHiddenRobot: hasHiddenRobot };
+}
+
+// 3. 處理「選擇權未行使」等特殊頁面
+var bodyText = document.body ? (document.body.innerText || '') : '';
+if (bodyText.indexOf('選擇權') !== -1 && bodyText.indexOf('未行使') !== -1) {
+    var codeBtns = document.querySelectorAll("button[onclick*='Next'], button[onclick*='goNext'], a[onclick*='Next']");
+    for (var i = 0; i < codeBtns.length; i++) {
+        if (isVisible(codeBtns[i])) {
+            codeBtns[i].click();
+            return { action: 'option_next_code', hasHiddenRobot: hasHiddenRobot };
+        }
+    }
+    var txtNext = findVisibleByText('button, a', '下一步');
+    if (txtNext) {
+        txtNext.click();
+        return { action: 'option_next_text', hasHiddenRobot: hasHiddenRobot };
+    }
+}
+
+// 4. 處理一般訊息對話框 (msgDialog)
+var msgBtn = document.getElementById('msgDialog_okBtn');
+if (isVisible(msgBtn)) {
+    msgBtn.click();
+    return { action: 'msg_ok', hasHiddenRobot: hasHiddenRobot };
+}
+
+// 5. 處理完成按鈕 (doProcess) -> 最後一步
+var finishBtn = document.querySelector('button[onclick="doProcess();"]');
+if (isVisible(finishBtn)) {
+    finishBtn.click();
+    return { action: 'finish', hasHiddenRobot: hasHiddenRobot };
+}
+
+// 6. 執行投票動作 (預設投票 + 關鍵字手動投票)
+var clickedDefault = false;
+var clickedManual = false;
+var nth = defaultVote === 'accept' ? 1 : (defaultVote === 'opposite' ? 2 : (defaultVote === 'abstain' ? 3 : 0));
+if (nth > 0) {
+    var defA = document.querySelector('table.c-votelist_docSection tr:nth-child(2) td:nth-child(2) a:nth-child(' + nth + ')');
+    if (defA) {
+        defA.click();
+        clickedDefault = true;
+    }
+}
+
+if (manualVote) {
+    var radios = document.querySelectorAll('td input[type="radio"]');
+    var visitedRows = new Set();
+    for (var i = 0; i < radios.length; i++) {
+        var row = radios[i].closest('tr');
+        if (!row || visitedRows.has(row)) continue;
+        visitedRows.add(row);
+        var txt = row.innerText || '';
+        var targetVal = '';
+        if (acceptList.some(function(k) { return txt.indexOf(k) !== -1; })) {
+            targetVal = 'A';
+        } else if (oppositeList.some(function(k) { return txt.indexOf(k) !== -1; })) {
+            targetVal = 'O';
+        } else if (abstainList.some(function(k) { return txt.indexOf(k) !== -1; })) {
+            targetVal = 'C';
+        }
+        if (targetVal) {
+            var rBtn = row.querySelector('input[value="' + targetVal + '"]');
+            if (rBtn) {
+                rBtn.click();
+                clickedManual = true;
+            }
+        }
+    }
+}
+
+// 7. 處理推進流程的按鈕 (確認投票結果、下一步、流程輔助按鈕、放棄)
+var flowAction = '';
+var confirmBtn = findVisibleByText('button, a', '確認投票結果');
+if (confirmBtn) {
+    confirmBtn.click();
+    flowAction = 'confirm';
+} else {
+    var nextBtn = findVisibleByText('button, a', '下一步');
+    if (nextBtn) {
+        nextBtn.click();
+        flowAction = 'next';
+    } else {
+        var selectors = [
+            'button[onclick="voteObj.checkVote(); return false;"]',
+            'button[onclick="voteObj.ignoreVote();voteObj.goNext(); return false;"]',
+            'button[onclick="voteObj.checkMeetingPartner(); return false;"]'
+        ];
+        for (var s = 0; s < selectors.length; s++) {
+            var fBtn = document.querySelector(selectors[s]);
+            if (isVisible(fBtn)) {
+                fBtn.click();
+                flowAction = 'flow_btn';
+                break;
+            }
+        }
+        if (!flowAction) {
+            var guBtn = document.querySelector('a[href="javascript:giveUp();"]');
+            if (isVisible(guBtn)) {
+                guBtn.click();
+                flowAction = 'give_up';
+            }
+        }
+    }
+}
+
+return {
+    action: flowAction || (clickedDefault || clickedManual ? 'voted' : 'idle'),
+    clickedDefault: clickedDefault,
+    clickedManual: clickedManual,
+    hasHiddenRobot: hasHiddenRobot
+};
+"""
+
+
 def voting():
     state.ensure_selenium()
     try:
@@ -11,203 +166,70 @@ def voting():
     except Exception:
         pass
     base_wait = 0.1 * state.vote_speed
+    poll_wait = min(0.08, max(0.03, base_wait * 0.4))
     start_time = time.time()
     max_vote_time = max(30.0, 300.0 * state.vote_speed)
 
     state.log_msg("進入投票頁面，開始偵測按鈕與流程...")
-
-    # 用來避免某些重複洗頻的 Log
     logged_hidden_robot = False
+    logged_vote_action = False
 
     while time.time() - start_time < max_vote_time:
         try:
-            time.sleep(base_wait)
+            time.sleep(poll_wait)
 
-            # 1. 處理機器人驗證與系統提示框 ($.modal.close)
-            try:
-                robot_close = state.driver.find_elements(state.By.CSS_SELECTOR, 'button[onclick="$.modal.close();return false;"]')
-                if robot_close:
-                    if robot_close[0].is_displayed():
-                        state.log_msg("偵測到『機器人驗證或系統提示』視窗！嘗試點擊關閉...")
-                        robot_close[0].click()
-                        state.log_msg("已發送關閉指令。")
-                        time.sleep(base_wait * 3)
-                        continue
-                    elif not logged_hidden_robot:
-                        state.log_msg("發現機器人驗證按鈕")
-                        logged_hidden_robot = True  # 只印一次避免洗畫面
-            except Exception as e:
-                state.log_msg(f"處理機器人驗證時發生錯誤: {e}")
+            res = state.driver.execute_script(
+                _JS_VOTING_STEP,
+                state.default_vote,
+                bool(state.manual_vote),
+                state.accept_list,
+                state.opposite_list,
+                state.abstain_list,
+            ) or {}
 
-            # 2. 處理「略過」按鈕
-            try:
-                ignore_btns = state.driver.find_elements(state.By.CSS_SELECTOR, 'button[onclick*="ignoreVote"]')
-                if ignore_btns and ignore_btns[0].is_displayed():
-                    state.log_msg("偵測到『略過』按鈕，嘗試點擊...")
-                    ignore_btns[0].click()
-                    state.log_msg("已點擊略過。")
-                    time.sleep(base_wait * 5)
-                    continue
-            except Exception:
-                pass  # 避免干擾主流程
+            if res.get("hasHiddenRobot") and not logged_hidden_robot:
+                state.log_msg("發現機器人驗證按鈕")
+                logged_hidden_robot = True
 
-            # 3. 處理「選擇權未行使」等特殊頁面
-            try:
-                body_list = state.driver.find_elements(state.By.TAG_NAME, "body")
-                if body_list:
-                    body_text = body_list[0].text
-                    if "選擇權" in body_text and "未行使" in body_text:
-                        clicked_backup = False
-                        code_btns = state.driver.find_elements(state.By.CSS_SELECTOR, "button[onclick*='Next'], button[onclick*='goNext'], a[onclick*='Next']")
-                        for btn in code_btns:
-                            if btn.is_displayed():
-                                state.log_msg("處理選擇權頁面，點擊下一步 (代碼綁定)...")
-                                btn.click()
-                                clicked_backup = True
-                                break
+            if res.get("clickedDefault") and not logged_vote_action:
+                state.log_msg("已透過腳本執行預設投票")
+                logged_vote_action = True
+            if res.get("clickedManual"):
+                state.log_msg("已依據關鍵字清單執行手動投票。")
 
-                        if not clicked_backup:
-                            text_btns = state.driver.find_elements(state.By.XPATH, "//button[contains(text(),'下一步')] | //a[contains(text(),'下一步')]")
-                            if text_btns and text_btns[0].is_displayed():
-                                state.log_msg("處理選擇權頁面，點擊下一步 (文字綁定)...")
-                                text_btns[0].click()
-                                clicked_backup = True
-
-                        if clicked_backup:
-                            time.sleep(base_wait * 2)
-                            continue
-            except state.StaleElementReferenceException:
-                continue
-            except Exception:
-                pass
-
-            # 4. 處理一般訊息對話框 (msgDialog)
-            try:
-                msg_btns = state.driver.find_elements(state.By.ID, "msgDialog_okBtn")
-                if msg_btns and msg_btns[0].is_displayed():
-                    state.log_msg("偵測到系統訊息對話框，嘗試點擊確認...")
-                    msg_btns[0].click()
-                    continue
-            except Exception:
-                pass
-
-            # 5. 處理完成按鈕 (doProcess) -> 這是成功投完的最後一步
-            try:
-                finish_btns = state.driver.find_elements(state.By.CSS_SELECTOR, 'button[onclick="doProcess();"]')
-                if finish_btns and finish_btns[0].is_displayed():
-                    state.log_msg("偵測到『完成投票』按鈕，點擊送出！")
-                    finish_btns[0].click()
-                    return True  # 成功結束
-            except Exception:
-                pass
-
-            # 6. 執行投票動作 (點擊贊成/反對/棄權)
-            clicked_vote = False
-            try:
-                js_script = ""
-                if state.default_vote == "accept":
-                    js_script = "var a = document.querySelector('table.c-votelist_docSection tr:nth-child(2) td:nth-child(2) a:nth-child(1)'); if(a) { a.click(); return true; } else { return false; }"
-                elif state.default_vote == "opposite":
-                    js_script = "var a = document.querySelector('table.c-votelist_docSection tr:nth-child(2) td:nth-child(2) a:nth-child(2)'); if(a) { a.click(); return true; } else { return false; }"
-                elif state.default_vote == "abstain":
-                    js_script = "var a = document.querySelector('table.c-votelist_docSection tr:nth-child(2) td:nth-child(2) a:nth-child(3)'); if(a) { a.click(); return true; } else { return false; }"
-
-                if js_script:
-                    if state.driver.execute_script(js_script):
-                        if not getattr(state.driver, '_logged_vote_action', False):  # 簡單防止重複洗頻
-                            state.log_msg("已透過腳本執行預設投票")
-                            state.driver._logged_vote_action = True
-                        clicked_vote = True
-
-                if state.manual_vote:
-                    rows = state.driver.find_elements(state.By.XPATH, '//td/input[@type="radio"]/../..')
-                    for row in rows:
-                        txt = row.text
-                        if any(k in txt for k in state.accept_list):
-                            r_btns = row.find_elements(state.By.CSS_SELECTOR, 'input[value="A"]')
-                            if r_btns:
-                                r_btns[0].click()
-                                clicked_vote = True
-                        elif any(k in txt for k in state.opposite_list):
-                            r_btns = row.find_elements(state.By.CSS_SELECTOR, 'input[value="O"]')
-                            if r_btns:
-                                r_btns[0].click()
-                                clicked_vote = True
-                        elif any(k in txt for k in state.abstain_list):
-                            r_btns = row.find_elements(state.By.CSS_SELECTOR, 'input[value="C"]')
-                            if r_btns:
-                                r_btns[0].click()
-                                clicked_vote = True
-                    if clicked_vote:
-                        state.log_msg("已依據關鍵字清單執行手動投票。")
-            except Exception:
-                pass
-
-            if clicked_vote:
-                time.sleep(base_wait)
-
-            # 7. 處理推進流程的按鈕 (確認投票結果、下一步)
-            action_taken = False
-
-            # 7-1. 確認投票結果
-            confirm_btns = state.driver.find_elements(state.By.XPATH, "//button[contains(text(),'確認投票結果')] | //a[contains(text(),'確認投票結果')]")
-            for btn in confirm_btns:
-                try:
-                    if btn.is_displayed():
-                        state.log_msg("準備點擊『確認投票結果』...")
-                        btn.click()
-                        action_taken = True
-                        break
-                except state.StaleElementReferenceException:
-                    continue
-
-            # 7-2. 下一步
-            if not action_taken:
-                next_btns = state.driver.find_elements(state.By.XPATH, "//button[contains(text(),'下一步')] | //a[contains(text(),'下一步')]")
-                for btn in next_btns:
-                    try:
-                        if btn.is_displayed():
-                            state.log_msg("準備點擊『下一步』...")
-                            btn.click()
-                            action_taken = True
-                            time.sleep(base_wait * 2)
-                            break
-                    except state.StaleElementReferenceException:
-                        continue
-
-            # 7-3. 其他腳本觸發的流程按鈕
-            if not action_taken:
-                selectors = [
-                    'button[onclick="voteObj.checkVote(); return false;"]',
-                    'button[onclick="voteObj.ignoreVote();voteObj.goNext(); return false;"]',
-                    'button[onclick="voteObj.checkMeetingPartner(); return false;"]',
-                ]
-                for sel in selectors:
-                    btns = state.driver.find_elements(state.By.CSS_SELECTOR, sel)
-                    for btn in btns:
-                        try:
-                            if btn.is_displayed():
-                                state.log_msg("點擊系統流程輔助按鈕...")
-                                btn.click()
-                                action_taken = True
-                                break
-                        except state.StaleElementReferenceException:
-                            continue
-                    if action_taken:
-                        break
-
-            # 8. 處理放棄按鈕 (防呆)
-            if not action_taken:
-                gu_btn = state.driver.find_elements(state.By.CSS_SELECTOR, 'a[href="javascript:giveUp();"]')
-                if gu_btn and gu_btn[0].is_displayed():
-                    state.log_msg("發現『放棄』按鈕，執行點擊...")
-                    gu_btn[0].click()
+            action = res.get("action", "idle")
+            if action == "finish":
+                state.log_msg("偵測到『完成投票』按鈕，點擊送出！")
+                return True
+            elif action == "robot_close":
+                state.log_msg("偵測到『機器人驗證或系統提示』視窗！嘗試點擊關閉...")
+                state.log_msg("已發送關閉指令。")
+                time.sleep(min(0.25, base_wait * 2))
+            elif action == "ignore_vote":
+                state.log_msg("偵測到『略過』按鈕，嘗試點擊...")
+                state.log_msg("已點擊略過。")
+                time.sleep(min(0.35, base_wait * 3))
+            elif action == "option_next_code":
+                state.log_msg("處理選擇權頁面，點擊下一步 (代碼綁定)...")
+                time.sleep(min(0.2, base_wait * 1.5))
+            elif action == "option_next_text":
+                state.log_msg("處理選擇權頁面，點擊下一步 (文字綁定)...")
+                time.sleep(min(0.2, base_wait * 1.5))
+            elif action == "msg_ok":
+                state.log_msg("偵測到系統訊息對話框，嘗試點擊確認...")
+            elif action == "confirm":
+                state.log_msg("準備點擊『確認投票結果』...")
+            elif action == "next":
+                state.log_msg("準備點擊『下一步』...")
+                time.sleep(min(0.2, base_wait * 1.5))
+            elif action == "flow_btn":
+                state.log_msg("點擊系統流程輔助按鈕...")
+            elif action == "give_up":
+                state.log_msg("發現『放棄』按鈕，執行點擊...")
 
         except state.StaleElementReferenceException:
-            # 這是 Selenium 常見狀況，代表網頁正在刷新，元素失效，直接繼續下一次迴圈即可
             continue
         except Exception:
-            # 捕捉其他未預期的錯誤，但不中斷迴圈
             pass
 
     state.log_msg("投票流程超時，未能完成該筆投票。")
@@ -233,10 +255,10 @@ def autovote(user_ID):
         if "tc_estock_welshas" not in state.driver.current_url:
             state.driver.get("https://stockservices.tdcc.com.tw/evote/shareholder/000/tc_estock_welshas.html")
 
-        for _ in range(50):
+        for _ in range(100):
             if state.driver.find_elements(state.By.NAME, 'qryStockId'):
                 break
-            time.sleep(base_wait)
+            time.sleep(min(0.05, base_wait))
 
         state.log_msg("------ 列表掃描中 ------")
         page_turn_count = 0  # === ✨ 新增：翻頁計數器 ===
@@ -244,27 +266,26 @@ def autovote(user_ID):
         while True:
             pass_active_form()
             try:
-                # 🚀 神級優化：直接用 XPATH 一次性篩選出包含「未投票」文字的列
-                target_rows = state.driver.find_elements(state.By.XPATH, "//tr[contains(., '未投票')]")
-                target_row = None
-                target_stock_id = ""
-                target_stock_name = ""
+                # 單次 JS 掃描當頁第一筆不在 failed_attempts 的未投票列
+                found_item = state.driver.execute_script("""
+                    var failed = new Set(arguments[0] || []);
+                    var rows = document.querySelectorAll('tr');
+                    for (var i = 0; i < rows.length; i++) {
+                        var txt = (rows[i].innerText || '').trim();
+                        if (txt.indexOf('未投票') !== -1) {
+                            var parts = txt.split(/\\s+/);
+                            var sid = parts[0] || '';
+                            if (sid && !failed.has(sid)) {
+                                return { id: sid, name: parts[1] || '' };
+                            }
+                        }
+                    }
+                    return null;
+                """, list(failed_attempts))
 
-                if target_rows:
-                    for row in target_rows:
-                        try:
-                            row_text = row.text
-                            if "未投票" in row_text:
-                                parts = row_text.split(" ")
-                                s_id = parts[0]
-                                if s_id in failed_attempts:
-                                    continue
-                                target_row = row
-                                target_stock_id = s_id
-                                target_stock_name = parts[1] if len(parts) > 1 else ""
-                                break
-                        except state.StaleElementReferenceException:
-                            continue
+                target_row = bool(found_item)
+                target_stock_id = found_item["id"] if found_item else ""
+                target_stock_name = found_item["name"] if found_item else ""
 
                 if target_row:
                     state.log_msg(f"發現未投票: {target_stock_id} {target_stock_name}")
@@ -312,7 +333,7 @@ def autovote(user_ID):
 
                                         if target_stock_id not in state.voteinfolist[user_ID]:
                                             state.voteinfolist[user_ID][target_stock_id] = 0
-                                        write_voteinfolist(state.voteinfolist)
+                                        write_voteinfolist(state.voteinfolist, user_id=user_ID)
                                         state.session_results[user_ID]['success'].append(record_text)
                                         state.log_msg(f"[{target_stock_id}] 投票成功！")
                                     else:

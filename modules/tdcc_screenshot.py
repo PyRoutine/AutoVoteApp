@@ -3,38 +3,76 @@ import io
 import re
 import glob
 import time
+import base64
 import datetime
+from concurrent.futures import ThreadPoolExecutor
 from modules import state
 from modules.storage import generate_combined_egift_file
 from modules.tdcc_browser import pass_active_form
+
+_save_executor = ThreadPoolExecutor(max_workers=2)
+_pending_save_futures = []
+
+
+def _write_png_bytes(file_path, data):
+    os.makedirs(os.path.dirname(file_path), exist_ok=True)
+    with open(file_path, "wb") as f:
+        f.write(data)
+
+
+def flush_screenshot_saves():
+    """等待所有背景寫檔中的截圖落盤完成。"""
+    global _pending_save_futures
+    futures = _pending_save_futures
+    _pending_save_futures = []
+    for fut in futures:
+        try:
+            fut.result(timeout=15)
+        except Exception as e:
+            state.log_msg(f"背景寫入截圖失敗: {e}")
+
+
+def _wait_for_paint():
+    """等待 2 個 requestAnimationFrame 確保 CSS zoom 與版面重繪完成。"""
+    try:
+        state.driver.execute_async_script(
+            "var cb = arguments[0]; requestAnimationFrame(function(){ requestAnimationFrame(cb); });"
+        )
+    except Exception:
+        time.sleep(0.05)
+    # 若使用者刻意調慢 shot_speed (> 1.0)，保留額外緩衝給慢速機器
+    if state.shot_speed > 1.0:
+        time.sleep(min(0.4, (state.shot_speed - 1.0) * 0.15))
+
+
+def _wait_back_to_list(row_index, poll_wait):
+    """單次 JS 快速檢查返回列表後的表格就緒狀態。"""
+    for _ in range(120):
+        try:
+            ready = state.driver.execute_script(
+                "return !!(document.querySelector('[name=\"qryStockId\"]') && document.querySelectorAll('tr').length > arguments[0]);",
+                row_index,
+            )
+            if ready:
+                return
+        except Exception:
+            pass
+        time.sleep(poll_wait)
 
 
 def screenshot(user_id, info, override_name=None):
     state.ensure_selenium()
     try:
-        from PIL import Image
         state.driver.execute_script("""
             document.body.style.width = '1600px';      
             document.body.style.minWidth = '1600px';   
             document.body.style.marginLeft = '0px';
             document.body.style.zoom = '1.1'; 
         """)
-        time.sleep(0.2 * state.shot_speed)  # 套用分離後的截圖等待速度
+        _wait_for_paint()
 
         x_start, y_start = 255, 170
         width_rect, height_rect = 1248, 339
-
-        body_el = state.driver.find_element(state.By.TAG_NAME, "body")
-        png_data = body_el.screenshot_as_png
-
-        img = Image.open(io.BytesIO(png_data))
-
-        left = x_start
-        top = y_start
-        right = x_start + width_rect
-        bottom = y_start + height_rect
-
-        cropped_img = img.crop((left, top, min(img.width, right), min(img.height, bottom)))
 
         display_name = override_name if override_name else state.user_name_map.get(user_id, str(user_id))
         stock_name = info[1].replace('*', '')
@@ -52,14 +90,46 @@ def screenshot(user_id, info, override_name=None):
             save_dir = state.base_path
             filename = f"{date_prefix}_{info[0]}_{stock_name}_{safe_display_name}.png"
 
-        if not os.path.exists(save_dir):
-            os.makedirs(save_dir)
-        cropped_img.save(os.path.join(save_dir, filename))
+        save_path = os.path.join(save_dir, filename)
 
+        # 優先使用 CDP 直接區域截圖（免截整頁、免 PIL 編解碼），失敗則自動回退 PIL 裁切
+        png_bytes = None
         try:
-            img.close()
+            body_offset = state.driver.execute_script("""
+                var r = document.body.getBoundingClientRect();
+                return { x: Math.max(0, r.left + window.scrollX), y: Math.max(0, r.top + window.scrollY) };
+            """) or {"x": 0, "y": 0}
+            cdp_res = state.driver.execute_cdp_cmd("Page.captureScreenshot", {
+                "format": "png",
+                "fromSurface": True,
+                "captureBeyondViewport": True,
+                "clip": {
+                    "x": body_offset["x"] + x_start,
+                    "y": body_offset["y"] + y_start,
+                    "width": width_rect,
+                    "height": height_rect,
+                    "scale": 1,
+                },
+            })
+            if cdp_res and cdp_res.get("data"):
+                png_bytes = base64.b64decode(cdp_res["data"])
         except Exception:
-            pass
+            png_bytes = None
+
+        if png_bytes is not None:
+            _pending_save_futures.append(_save_executor.submit(_write_png_bytes, save_path, png_bytes))
+        else:
+            from PIL import Image
+            body_el = state.driver.find_element(state.By.TAG_NAME, "body")
+            png_data = body_el.screenshot_as_png
+            img = Image.open(io.BytesIO(png_data))
+            cropped_img = img.crop((x_start, y_start, min(img.width, x_start + width_rect), min(img.height, y_start + height_rect)))
+            os.makedirs(save_dir, exist_ok=True)
+            cropped_img.save(save_path)
+            try:
+                img.close()
+            except Exception:
+                pass
 
         state.log_msg(f"截圖已保存: {filename}")
         return 0
@@ -71,7 +141,7 @@ def screenshot(user_id, info, override_name=None):
 def auto_screenshot(user_id, stock_id):
     state.ensure_selenium()
     try:
-        state.driver.implicitly_wait(0.01)
+        state.driver.implicitly_wait(0)
     except Exception:
         pass
 
@@ -81,6 +151,7 @@ def auto_screenshot(user_id, stock_id):
         state.session_results[user_id]['success_screenshot'] = []
 
     base_wait = 0.1 * state.shot_speed
+    poll_wait = min(0.05, max(0.03, base_wait))
     try:
         state.log_msg(f"搜尋股票: {stock_id}")
         pass_active_form()
@@ -109,23 +180,27 @@ def auto_screenshot(user_id, stock_id):
             state.driver.execute_script("arguments[0].click();", search_btn)
         # ----------------------------------------
 
-        # === 🌟 修正一：確保表格完全載入後再計算筆數 ===
+        # === 單次 JS 快速確認表格載入穩定 ===
         matching_rows_count = 0
         stable_count = 0
-        for _ in range(50):
-            time.sleep(base_wait * 2)
+        sid_str = str(stock_id)
+        for _ in range(100):
+            time.sleep(poll_wait)
             try:
-                rows = state.driver.find_elements(state.By.TAG_NAME, 'tr')
-                current_count = 0
-                if len(rows) > 1:
-                    for r_idx in range(1, len(rows)):
-                        if str(stock_id) in rows[r_idx].text:
-                            current_count += 1
+                current_count = state.driver.execute_script("""
+                    var sid = arguments[0];
+                    var rows = document.querySelectorAll('tr');
+                    var cnt = 0;
+                    for (var i = 1; i < rows.length; i++) {
+                        if ((rows[i].innerText || '').indexOf(sid) !== -1) cnt++;
+                    }
+                    return cnt;
+                """, sid_str) or 0
 
                 if current_count > 0:
                     if current_count == matching_rows_count:
                         stable_count += 1
-                        if stable_count >= 2:  # 連續確認數量沒有變動，代表已經全部載入
+                        if stable_count >= 2:
                             break
                     else:
                         matching_rows_count = current_count
@@ -321,15 +396,14 @@ def auto_screenshot(user_id, stock_id):
                             pass
                         time.sleep(base_wait)
                 else:
-                    for _ in range(10):
-                        try:
-                            btn = state.driver.find_element(state.By.ID, "msgDialog_okBtn")
-                            if btn.is_displayed():
-                                btn.click()
-                                break
-                        except Exception:
-                            pass
-                        time.sleep(base_wait)
+                    # 內頁返回按鈕已就緒，僅即時檢查一次 msgDialog，避免無彈窗時空轉 10 輪
+                    try:
+                        state.driver.execute_script("""
+                            var b = document.getElementById('msgDialog_okBtn');
+                            if (b && b.offsetParent !== null) b.click();
+                        """)
+                    except Exception:
+                        pass
 
                 # ================= 【第二道防線：抓到實際戶名後再次比對】 =================
                 if matching_rows_count == 1:
@@ -345,16 +419,8 @@ def auto_screenshot(user_id, stock_id):
                         except Exception:
                             pass
 
-                        # === 🌟 修正二：跳過重複截圖時，一樣要等列表重新載入 ===
-                        for _ in range(50):
-                            time.sleep(base_wait * 2)
-                            try:
-                                if state.driver.find_elements(state.By.NAME, 'qryStockId'):
-                                    temp_rows = state.driver.find_elements(state.By.TAG_NAME, 'tr')
-                                    if len(temp_rows) > row_index:
-                                        break
-                            except Exception:
-                                pass
+                        # === 跳過重複截圖時，單次 JS 等待列表重新載入 ===
+                        _wait_back_to_list(row_index, poll_wait)
                         continue
                 # ===========================================================================
 
@@ -371,17 +437,8 @@ def auto_screenshot(user_id, stock_id):
                 except Exception:
                     pass
 
-                # === 🌟 修正三：確保返回列表後，表格已經重新載入，避免下一個迴圈抓空 ===
-                for _ in range(50):
-                    time.sleep(base_wait * 2)
-                    try:
-                        if state.driver.find_elements(state.By.NAME, 'qryStockId'):
-                            temp_rows = state.driver.find_elements(state.By.TAG_NAME, 'tr')
-                            if len(temp_rows) > row_index:
-                                break
-                    except Exception:
-                        pass
-                # =======================================================================
+                # === 返回列表後單次 JS 等待表格重新載入 ===
+                _wait_back_to_list(row_index, poll_wait)
 
             except Exception as e:
                 state.log_msg(f"第 {row_index} 筆流程錯誤: {e}")
