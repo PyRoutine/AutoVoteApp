@@ -1,0 +1,25 @@
+name: Preflight Check
+
+on:
+  push:
+    branches: [main, dev]
+  pull_request:
+    branches: [main, dev]
+
+jobs:
+  preflight:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install minimal test dependency
+        run: pip install cryptography
+
+      - name: Run preflight checks
+        run: python tests/preflight_check.py --skip-gui

@@ -36,7 +36,7 @@
 必須符合以下條件，才可由 `dev` 開 PR 合併進 `main` 並發布正式版（`X.Y`）：
 1. **樣本數驗證**：已於真實 TDCC 環境以開發版累積足夠樣本數（含多帳號、跨頁股東會、投票簽章、撤銷選憑證、單筆補圖、E-Gift 掃描）。
 2. **穩定度確認**：執行報告（`Log/*_自動化任務報告.txt`）無卡死、無憑證簽章中斷、無漏圖或異常重試。
-3. **雙版本檢查**：完整版（`AutoVote`）與精簡版（`AutoVoteLite`）皆通過語法與獨立啟動驗證。
+3. **防呆與雙版本檢查**：通過 `python tests/preflight_check.py --channel stable`（語法編譯、版本排序、更新頻道回退、敏感檔保護、`main` 分支檢查，以及完整版 `AutoVote`／精簡版 `AutoVoteLite` 獨立 GUI 啟動冒煙測試）。
 4. **合併與發版**：由 `dev → main` 透過 PR 合併後，切回 `main` 以正式版頻道打包並發布同版號雙版本 EXE（`AutoVote_vX.Y.exe` + `AutoVoteLite_vX.Y.exe`）與更新 `version.json`／`version_lite.json`。
 
 ## 2. 安全與機密檔案保護
