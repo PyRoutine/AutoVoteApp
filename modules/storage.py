@@ -42,6 +42,10 @@ def load_config_from_disk():
                         state.join_draw = (line.split(":::")[1].strip() == 'True')
                     if "ignore_update_until:::" in line:
                         state.ignore_update_until = float(line.split(":::")[1])
+                    if "update_channel:::" in line:
+                        ch = line.split(":::")[1].strip().lower()
+                        if ch in (state.CHANNEL_STABLE, state.CHANNEL_BETA):
+                            state.update_channel = ch
                     if "pane_sash_pos:::" in line:
                         state.pane_sash_pos = int(line.split(":::")[1])
                     if "browser_choice:::" in line:
@@ -118,6 +122,7 @@ def save_config_to_disk():
         f.write(f"disc_window_geom:::{state.disc_window_geom}\n")
         f.write(f"join_draw:::{state.join_draw}\n")
         f.write(f"ignore_update_until:::{state.ignore_update_until}\n")
+        f.write(f"update_channel:::{state.update_channel}\n")
         f.write(f"pane_sash_pos:::{state.pane_sash_pos}\n")
         f.write(f"browser_choice:::{state.browser_choice}\n")
         f.write(f"last_selected_site:::{state.last_selected_site}\n")
@@ -227,7 +232,12 @@ def generate_session_report(start_t=None, end_t=None, count=0):
             f.write(f"時間: {datetime.datetime.now().strftime('%Y-%m-%d %H:%M:%S')}\n")
 
             # --- 新增：速率與環境紀錄 ---
+            try:
+                from __version__ import CURRENT_VERSION as _rpt_ver
+            except Exception:
+                _rpt_ver = "unknown"
             f.write(f"【執行環境設定】\n")
+            f.write(f"  - 程式版本: v{_rpt_ver} (頻道: {state.update_channel})\n")
             f.write(f"  - 登入方式: 依各帳號設定獨立切換\n")
             f.write(f"  - 投票操作速率: {state.vote_speed}\n")
             f.write(f"  - 截圖等待速率: {state.shot_speed}\n")

@@ -8,8 +8,13 @@ from modules.security import get_app_data_path
 EDITION_FULL = "full"
 EDITION_LITE = "lite"
 
+CHANNEL_STABLE = "stable"
+CHANNEL_BETA = "beta"
+
 VERSION_INFO_URL = "https://raw.githubusercontent.com/PyRoutine/AutoVoteApp/refs/heads/main/version.json"
 LITE_VERSION_INFO_URL = "https://raw.githubusercontent.com/PyRoutine/AutoVoteApp/refs/heads/main/version_lite.json"
+BETA_VERSION_INFO_URL = "https://raw.githubusercontent.com/PyRoutine/AutoVoteApp/refs/heads/main/version_beta.json"
+LITE_BETA_VERSION_INFO_URL = "https://raw.githubusercontent.com/PyRoutine/AutoVoteApp/refs/heads/main/version_lite_beta.json"
 
 EDITION_CONFIG = {
     EDITION_FULL: {
@@ -17,16 +22,20 @@ EDITION_CONFIG = {
         "subtitle": "本地端硬體金鑰加密 / 自動投票、補圖與憑證存檔",
         "welcome_desc": "本程式為輔助投票+截圖小幫手，資料皆留存於電腦內，請放心使用",
         "version_info_url": VERSION_INFO_URL,
+        "beta_version_info_url": BETA_VERSION_INFO_URL,
         "exe_prefix": "AutoVote",
         "version_json": "version.json",
+        "beta_version_json": "version_beta.json",
     },
     EDITION_LITE: {
         "title": "股東e票通 - 補圖與 E-Gift 小幫手",
         "subtitle": "本地端硬體金鑰加密 / 單筆補圖、E-Gift 掃描與憑證存檔",
         "welcome_desc": "本程式為補圖與 E-Gift 掃描小幫手，資料皆留存於電腦內，請放心使用",
         "version_info_url": LITE_VERSION_INFO_URL,
+        "beta_version_info_url": LITE_BETA_VERSION_INFO_URL,
         "exe_prefix": "AutoVoteLite",
         "version_json": "version_lite.json",
+        "beta_version_json": "version_lite_beta.json",
     },
 }
 
@@ -36,6 +45,15 @@ app_edition = EDITION_FULL
 def get_edition_config(edition=None):
     key = edition or app_edition
     return EDITION_CONFIG.get(key, EDITION_CONFIG[EDITION_FULL])
+
+
+def is_beta_version(version_str):
+    text = str(version_str or "").lower()
+    return any(tag in text for tag in ("-beta", "-dev", "-rc", "beta"))
+
+
+def is_beta_mode(version_str=None):
+    return (update_channel == CHANNEL_BETA) or is_beta_version(version_str)
 
 UI_GEOM_VERSION = 3
 DEFAULT_SASH_RATIO = 0.51
@@ -85,6 +103,7 @@ session_results = {}
 user_name_map = {}
 execution_logs = []
 ignore_update_until = 0.0  # 紀錄暫停自動檢查更新的時間戳記
+update_channel = CHANNEL_STABLE  # 更新頻道：stable（正式版）或 beta（開發版測試頻道）
 last_selected_site = "【不開啟任何網頁】"  # 記憶上次選擇的網頁
 
 CONFIG_DIR = get_app_data_path()

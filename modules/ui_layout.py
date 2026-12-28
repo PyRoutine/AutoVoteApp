@@ -70,6 +70,21 @@ def build_main_widgets(
         pady=1,
     ).pack(side="left", padx=(8, 0))
 
+    app.beta_badge_pill = RoundedPill(
+        title_row,
+        text="開發版",
+        radius=8,
+        outer_bg=THEME["header_bg"],
+        fill="#FEF3C7",
+        border="#F59E0B",
+        fg="#B45309",
+        font=F_BOLD,
+        padx=8,
+        pady=1,
+    )
+    if state.is_beta_mode(current_version):
+        app.beta_badge_pill.pack(side="left", padx=(6, 0))
+
     tk.Label(
         title_stack,
         text=edition_cfg["subtitle"],
@@ -709,6 +724,64 @@ def build_main_widgets(
     path_entry_shot.pack(side="left", fill="x", expand=True, padx=(0, 6))
     create_modern_button(shot_row, "複製", lambda: app._copy_to_clipboard(abs_shot_path, "已複製截圖存檔路徑"), variant="secondary", padx=10, pady=4, font=F_BODY, radius=8).pack(side="left", padx=(0, 4))
     create_modern_button(shot_row, "開啟", lambda: app._open_path_in_explorer(abs_shot_path), variant="primary_soft", padx=10, pady=4, font=F_BOLD, radius=8).pack(side="left")
+
+    card_channel, _ = create_card(
+        tab4,
+        "更新頻道與開發版模式",
+        subtitle="預設使用穩定正式版；若要搶先測試新功能或驗證效能優化，可切換至開發版頻道。",
+        accent="#D97706",
+        right_text="開發版" if state.is_beta_mode(current_version) else "正式版",
+    )
+    beta_box = RoundedBox(
+        card_channel,
+        radius=10,
+        outer_bg=THEME["card_bg"],
+        fill=THEME["subtle_bg"],
+        border=THEME["card_border"],
+        pad_x=10,
+        pad_y=7,
+    )
+    beta_box.pack(fill="x", pady=(0, 8))
+    tk.Checkbutton(
+        beta_box.inner,
+        text="啟用開發版模式（接收 Beta 測試版更新，待正式版發布後自動無縫升級）",
+        variable=app.beta_channel_var,
+        command=app.on_toggle_beta_channel,
+        bg=THEME["subtle_bg"],
+        activebackground=THEME["subtle_bg"],
+        fg=THEME["text"],
+        selectcolor=THEME["card_bg"],
+        font=F_BOLD,
+        relief="flat",
+        bd=0,
+        highlightthickness=0,
+        wraplength=420,
+        justify="left",
+        cursor="hand2",
+    ).pack(anchor="w")
+
+    ch_note = (
+        f"目前執行版本：v{current_version}"
+        + ("（開發測試版）" if state.is_beta_version(current_version) else "（正式版）")
+        + "。一般使用者建議維持關閉，僅在測試階段開啟。"
+    )
+    tk.Label(
+        card_channel,
+        text=ch_note,
+        font=F_BODY,
+        bg=THEME["card_bg"],
+        fg=THEME["text_sec"],
+        justify="left",
+        anchor="w",
+        wraplength=440,
+    ).pack(fill="x", pady=(0, 8))
+    create_modern_button(
+        card_channel,
+        "依目前頻道檢查更新",
+        on_check_updates,
+        variant="secondary",
+        pady=6,
+    ).pack(fill="x")
 
     card_disc, _ = create_card(
         tab4,

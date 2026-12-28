@@ -72,12 +72,19 @@ def check_for_updates(auto=False):
         if target_app is not None and hasattr(target_app, "edition_cfg")
         else state.get_edition_config()["version_info_url"]
     )
+    # 若本身正在執行開發版 EXE，即使設定未勾也以開發版頻道檢查（方便持續收到新 beta 與最終正式版）
+    effective_channel = (
+        state.CHANNEL_BETA
+        if state.is_beta_mode(CURRENT_VERSION)
+        else state.update_channel
+    )
     updater.check_for_updates(
         target_app,
         CURRENT_VERSION,
         version_info_url=version_url,
         auto=auto,
         on_ignore_save=(target_app.save_config if target_app is not None else None),
+        channel=effective_channel,
     )
 
 
@@ -90,7 +97,8 @@ class App(tk.Tk):
         state.app_edition = edition
         self.edition_cfg = state.get_edition_config(edition)
         self.withdraw()
-        self.title(self.edition_cfg["title"])
+        title_suffix = " [開發版]" if state.is_beta_version(CURRENT_VERSION) else ""
+        self.title(self.edition_cfg["title"] + title_suffix)
 
         # 預先載入設定，以取得儲存的視窗大小
         self.load_config()
@@ -145,7 +153,9 @@ class App(tk.Tk):
         self._stdout_redirector.start_polling()
         self._stderr_redirector.start_polling()
 
-        log_msg(f"=== 歡迎使用 {self.edition_cfg['title']} ===")
+        log_msg(f"=== 歡迎使用 {self.edition_cfg['title']} (v{CURRENT_VERSION}) ===")
+        if state.is_beta_mode(CURRENT_VERSION):
+            log_msg("🧪 目前處於【開發版模式 (Beta)】，測試穩定後將發布至正式版。")
         log_msg(self.edition_cfg["welcome_desc"])
         log_msg("小提示: 第一次使用請先到 [設定] 頁面輸入帳號喔！")
 
@@ -205,6 +215,21 @@ class App(tk.Tk):
         self.join_draw_var = tk.BooleanVar(value=state.join_draw)
         self.revoke_mode_var = tk.StringVar(value="specific")
         self.browser_choice_var = tk.StringVar(value=state.browser_choice)
+        self.beta_channel_var = tk.BooleanVar(value=(state.update_channel == state.CHANNEL_BETA))
+
+    def on_toggle_beta_channel(self):
+        state.update_channel = (
+            state.CHANNEL_BETA if self.beta_channel_var.get() else state.CHANNEL_STABLE
+        )
+        if hasattr(self, "beta_badge_pill"):
+            if state.is_beta_mode(CURRENT_VERSION):
+                if not self.beta_badge_pill.winfo_ismapped():
+                    self.beta_badge_pill.pack(side="left", padx=(6, 0))
+            else:
+                self.beta_badge_pill.pack_forget()
+        mode_text = "開發版模式 (Beta 測試頻道)" if state.update_channel == state.CHANNEL_BETA else "正式版頻道 (穩定)"
+        log_msg(f"🔄 更新頻道已切換為：{mode_text}")
+        self.save_config()
 
     def save_config(self):
         try:
@@ -227,6 +252,10 @@ class App(tk.Tk):
             state.name_source_mode = self.name_source_mode_var.get()
             state.join_draw = self.join_draw_var.get()
             state.browser_choice = self.browser_choice_var.get()
+            if hasattr(self, 'beta_channel_var'):
+                state.update_channel = (
+                    state.CHANNEL_BETA if self.beta_channel_var.get() else state.CHANNEL_STABLE
+                )
 
             if hasattr(self, 'selected_site'):
                 state.last_selected_site = self.selected_site.get()

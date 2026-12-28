@@ -1,4 +1,5 @@
 import os
+import re
 import sys
 import time
 import threading
@@ -14,17 +15,49 @@ from modules.ui_widgets import (
 )
 
 
-def check_for_updates(app, current_version, version_info_url=None, auto=False, on_ignore_save=None):
+def parse_version(v):
+    """解析版本號，支援正式版（如 5.5）與開發版（如 5.5-beta.1）。
+
+    排序規則：5.4 < 5.5-beta.1 < 5.5-beta.2 < 5.5 < 5.6-beta.1
+    """
+    text = str(v or "").strip().lstrip("vV")
+    m = re.match(r'^(\d+(?:\.\d+)*)(?:[-_.]?(?:beta|dev|rc)\.?(\d+)?)?$', text, re.IGNORECASE)
+    if not m:
+        nums = tuple(int(x) for x in re.findall(r'\d+', text)) or (0,)
+        is_stable = 0 if state.is_beta_version(text) else 1
+        return (nums, is_stable, 0)
+    core = tuple(int(x) for x in m.group(1).split('.'))
+    has_pre = bool(re.search(r'(?:beta|dev|rc)', text, re.IGNORECASE))
+    if has_pre:
+        pre_num = int(m.group(2)) if m.group(2) is not None else 0
+        return (core, 0, pre_num)
+    return (core, 1, 0)
+
+
+def check_for_updates(app, current_version, version_info_url=None, auto=False, on_ignore_save=None, channel=None):
     # 啟動背景執行緒來檢查網路，避免卡死主視窗 UI
-    url = version_info_url or state.get_edition_config().get("version_info_url", state.VERSION_INFO_URL)
+    cfg = state.get_edition_config()
+    stable_url = version_info_url or cfg.get("version_info_url", state.VERSION_INFO_URL)
+    beta_url = cfg.get("beta_version_info_url", state.BETA_VERSION_INFO_URL)
+    target_channel = channel or state.update_channel
     threading.Thread(
         target=_check_for_updates_thread,
-        args=(app, current_version, url, auto, on_ignore_save),
+        args=(app, current_version, stable_url, beta_url, target_channel, auto, on_ignore_save),
         daemon=True,
     ).start()
 
 
-def _check_for_updates_thread(app, current_version, version_info_url, auto, on_ignore_save=None):
+def _fetch_version_json(requests_mod, url, timestamp):
+    resp = requests_mod.get(f"{url}?t={timestamp}", timeout=5)
+    if resp.status_code != 200:
+        return None
+    data = resp.json()
+    if not isinstance(data, dict) or not data.get("version") or not data.get("url"):
+        return None
+    return data
+
+
+def _check_for_updates_thread(app, current_version, stable_url, beta_url, channel, auto, on_ignore_save=None):
     # 如果是系統自動檢查，且目前時間還在「7天免打擾」期間內，則直接略過
     if auto and time.time() < state.ignore_update_until:
         return
@@ -32,37 +65,66 @@ def _check_for_updates_thread(app, current_version, version_info_url, auto, on_i
     try:
         import requests
         timestamp = int(time.time())
-        url_with_timestamp = f"{version_info_url}?t={timestamp}"
 
-        response = requests.get(url_with_timestamp, timeout=5)
-        data = response.json()
-        remote_version = data.get("version")
-        download_url = data.get("url")
-        update_notes = data.get("notes", "無詳細更新說明")
+        candidates = []
+        stable_data = _fetch_version_json(requests, stable_url, timestamp)
+        if stable_data:
+            stable_data["_channel"] = state.CHANNEL_STABLE
+            candidates.append(stable_data)
 
-        def parse_version(v):
-            return [int(x) for x in v.split('.')]
+        if channel == state.CHANNEL_BETA and beta_url:
+            try:
+                beta_data = _fetch_version_json(requests, beta_url, timestamp)
+                if beta_data:
+                    beta_data["_channel"] = state.CHANNEL_BETA
+                    candidates.append(beta_data)
+            except Exception:
+                # 若尚未發布開發版 json，安靜回退至正式版清單
+                pass
+
+        if not candidates:
+            raise RuntimeError("無法取得遠端版本資訊")
+
+        best = max(candidates, key=lambda item: parse_version(item.get("version")))
+        remote_version = best.get("version")
+        download_url = best.get("url")
+        update_notes = best.get("notes", "無詳細更新說明")
+        is_remote_beta = (best.get("_channel") == state.CHANNEL_BETA) or state.is_beta_version(remote_version)
 
         if parse_version(remote_version) > parse_version(current_version):
             # 必須回到主執行緒 (Main Thread) 才能建立 Tkinter 視窗！
             app.after(
                 0,
                 lambda: _show_update_window(
-                    app, current_version, remote_version, download_url, update_notes, auto, on_ignore_save
+                    app,
+                    current_version,
+                    remote_version,
+                    download_url,
+                    update_notes,
+                    auto,
+                    on_ignore_save,
+                    is_beta=is_remote_beta,
                 ),
             )
         else:
             # 只有手動點擊檢查時，才跳出「已是最新版本」的提示
             if not auto:
-                app.after(0, lambda: messagebox.showinfo("檢查更新", f"目前已是最新版本 (v{current_version})"))
+                ch_label = "開發版測試頻道" if channel == state.CHANNEL_BETA else "正式版頻道"
+                app.after(
+                    0,
+                    lambda: messagebox.showinfo(
+                        "檢查更新",
+                        f"目前已是最新版本 (v{current_version})\n目前更新頻道：{ch_label}",
+                    ),
+                )
     except Exception as e:
         if not auto:
             app.after(0, lambda err=e: messagebox.showerror("更新失敗", f"無法檢查更新，請確認網路連線。\n({err})"))
 
 
-def _show_update_window(app, current_version, remote_version, download_url, update_notes, auto, on_ignore_save=None):
+def _show_update_window(app, current_version, remote_version, download_url, update_notes, auto, on_ignore_save=None, is_beta=False):
     update_win = tk.Toplevel(app) if app is not None else tk.Toplevel()
-    update_win.title("軟體更新通知")
+    update_win.title("開發版更新通知" if is_beta else "軟體更新通知")
     update_win.configure(bg=THEME["bg"])
     update_win.attributes('-topmost', True)
     update_win.minsize(440, 290)
@@ -87,10 +149,10 @@ def _show_update_window(app, current_version, remote_version, download_url, upda
 
     hdr = tk.Frame(content, bg=THEME["card_bg"])
     hdr.pack(fill="x", pady=(0, 10))
-    tk.Frame(hdr, bg=THEME["primary"], width=4, height=18).pack(side="left", padx=(0, 8))
+    tk.Frame(hdr, bg="#D97706" if is_beta else THEME["primary"], width=4, height=18).pack(side="left", padx=(0, 8))
     tk.Label(
         hdr,
-        text="發現新版本",
+        text="發現新開發版（Beta）" if is_beta else "發現新版本",
         font=F_TITLE,
         bg=THEME["card_bg"],
         fg=THEME["text"],
